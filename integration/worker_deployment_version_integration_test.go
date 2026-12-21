@@ -24,7 +24,14 @@ func TestWorkerDeploymentVersionProvider(t *testing.T) {
 	terraformBinary := findBinary(t, "TF_ACC_TERRAFORM_PATH", "terraform")
 	cliConfigPath := buildTerraformProvider(t)
 
-	workflowService := &deploymentVersionTestService{denyFirstVersionCreate: true, drainFirstVersionDelete: true}
+	workflowService := &deploymentVersionTestService{
+		// Temporal reports IAM that AWS hasn't applied yet as either error, depending on which Lambda call it denies.
+		versionCreateDenials: []string{
+			"default: cannot access the compute resource: Lambda GetFunction AccessDeniedException",
+			"default: failed to invoke lambda: operation error Lambda: Invoke, https response error StatusCode: 403, api error AccessDeniedException",
+		},
+		drainFirstVersionDelete: true,
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +168,7 @@ type deploymentVersionTestService struct {
 	mu                      sync.Mutex
 	deploymentName          string
 	currentBuildID          string
-	denyFirstVersionCreate  bool
+	versionCreateDenials    []string
 	drainFirstVersionDelete bool
 	pendingVersionCreateID  string
 	config                  *computepb.ComputeConfig
@@ -269,13 +276,14 @@ func (s *deploymentVersionTestService) CreateWorkerDeploymentVersion(_ context.C
 	if s.config != nil {
 		return nil, serviceerror.NewAlreadyExists("Worker Deployment Version already exists")
 	}
-	if s.denyFirstVersionCreate {
-		s.denyFirstVersionCreate = false
-		s.pendingVersionCreateID = request.GetRequestId()
-		return nil, serviceerror.NewFailedPrecondition("default: cannot access the compute resource: Lambda GetFunction AccessDeniedException")
-	}
 	if s.pendingVersionCreateID != "" && s.pendingVersionCreateID != request.GetRequestId() {
 		return nil, serviceerror.NewInvalidArgument("retry must keep the same request ID")
+	}
+	if len(s.versionCreateDenials) > 0 {
+		denial := s.versionCreateDenials[0]
+		s.versionCreateDenials = s.versionCreateDenials[1:]
+		s.pendingVersionCreateID = request.GetRequestId()
+		return nil, serviceerror.NewFailedPrecondition(denial)
 	}
 	s.pendingVersionCreateID = ""
 	s.config = proto.CloneOf(request.GetComputeConfig())

@@ -135,14 +135,20 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 }
 
 func (r *workerDeploymentVersionResource) createVersion(ctx context.Context, versionRequest *workflowservice.CreateWorkerDeploymentVersionRequest) error {
+	return retryLambdaAccessDenied(ctx, func() error {
+		_, err := r.workflowService.CreateWorkerDeploymentVersion(ctx, versionRequest)
+		return err
+	})
+}
+
+// retryLambdaAccessDenied retries call for about a minute while AWS denies Temporal access to the Lambda.
+// Temporal checks the invocation role when it saves a scaling group, and a role or policy created moments
+// earlier can be denied until IAM applies it.
+func retryLambdaAccessDenied(ctx context.Context, call func() error) error {
 	retryDelay := 2 * time.Second
 	for {
-		_, err := r.workflowService.CreateWorkerDeploymentVersion(ctx, versionRequest)
-		if err == nil || retryDelay > 32*time.Second {
-			return err
-		}
-		// A new IAM policy can take time to reach Lambda.
-		if !strings.Contains(err.Error(), "cannot access the compute resource") || !strings.Contains(err.Error(), "AccessDenied") {
+		err := call()
+		if err == nil || retryDelay > 32*time.Second || !strings.Contains(err.Error(), "AccessDenied") {
 			return err
 		}
 		select {
@@ -204,7 +210,7 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 		response.Diagnostics.Append(response.State.Set(ctx, &plannedVersion)...)
 		return
 	}
-	_, err = r.workflowService.UpdateWorkerDeploymentVersionComputeConfig(ctx, &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{
+	updateRequest := &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{
 		Namespace:         r.namespace,
 		DeploymentVersion: plannedVersion.deploymentVersion(),
 		ComputeConfigScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{
@@ -214,6 +220,10 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 			},
 		},
 		RequestId: uuid.NewString(),
+	}
+	err = retryLambdaAccessDenied(ctx, func() error {
+		_, err := r.workflowService.UpdateWorkerDeploymentVersionComputeConfig(ctx, updateRequest)
+		return err
 	})
 	if err != nil {
 		response.Diagnostics.AddError("Update Temporal scaling group", err.Error())
