@@ -1,64 +1,271 @@
-# Terraform Provider Scaffolding (Terraform Plugin Framework)
+# Temporal Namespace Terraform provider
 
-_This template repository is built on the [Terraform Plugin Framework](https://github.com/hashicorp/terraform-plugin-framework). The template repository built on the [Terraform Plugin SDK](https://github.com/hashicorp/terraform-plugin-sdk) can be found at [terraform-provider-scaffolding](https://github.com/hashicorp/terraform-provider-scaffolding). See [Which SDK Should I Use?](https://developer.hashicorp.com/terraform/plugin/framework-benefits) in the Terraform documentation for additional information._
+Prototype a namespace-scoped Schedule resource using the Temporal Workflow Service.
+The Schedule resource starts a Workflow on one Task Queue using a weekly
+calendar, richer calendars, elapsed-time intervals, or cron expressions.
 
-This repository is a *template* for a [Terraform](https://www.terraform.io) provider. It is intended as a starting point for creating Terraform providers, containing:
+## Plan
 
-- A resource and a data source (`internal/provider/`),
-- Examples (`examples/`) and generated documentation (`docs/`),
-- Miscellaneous meta files.
+1. **Provider configuration.** Follow the official provider's `endpoint` and
+   optional sensitive `api_key` naming. An explicit key takes precedence over
+   the environment fallback. Require the Temporal frontend `endpoint` and the
+   existing `namespace` in the provider block. Use `TEMPORAL_API_KEY` for the
+   Workflow Service, with TLS when sending a key. Support local development
+   without credentials. The
+   [official provider](https://github.com/temporalio/terraform-provider-temporalcloud/blob/main/internal/provider/provider.go#L39-L129)
+   connects to Cloud Ops and uses `TEMPORAL_CLOUD_API_KEY`.
+2. **First lifecycle milestone.** Create one Schedule in a local Namespace and
+   describe it to verify its Workflow target and calendar. Destroy it and
+   confirm that Temporal reports it missing. Repeat in an API-key-enabled test
+   Namespace using a namespace-scoped credential. Keep the Read operation so
+   Terraform can refresh state and recognize a Schedule that has been deleted.
+3. **Follow-up.** Verify in-place changes and clean plans after create and
+   update. Add plan-time validation for Schedule inputs.
 
-These files contain boilerplate code that you will need to edit to create your own Terraform provider. Tutorials for creating Terraform providers can be found on the [HashiCorp Developer](https://developer.hashicorp.com/terraform/tutorials/providers-plugin-framework) platform. _Terraform Plugin Framework specific guides are titled accordingly._
+## Schedule timing
 
-Please see the [GitHub template repository documentation](https://help.github.com/en/github/creating-cloning-and-archiving-repositories/creating-a-repository-from-a-template) for how to create a new repository from this template on GitHub.
+Use the simple weekly fields `hour`, `minute`, and `days_of_week` together,
+or choose any combination of the following:
 
-Once you've written your provider, you'll want to [publish it on the Terraform Registry](https://developer.hashicorp.com/terraform/registry/providers/publishing) so that others can use it.
+- `intervals = ["15m", "1h/5m"]` runs every 15 minutes and on the hourly
+  grid offset by five minutes. Intervals measure elapsed time from the Unix
+  epoch, so the time zone does not affect them.
+- `calendars_json = jsonencode([{ hour = [9, 17], day_of_week = [1, 2, 3, 4, 5] }])`
+  runs at 9 a.m. and 5 p.m. on weekdays. Calendar objects accept integer
+  lists for `second`, `minute`, `hour`, `day_of_month`, `month`, `year`, and
+  `day_of_week` (Sunday is 0). Omitted hour, minute, and second default to
+  zero. Other omitted fields match every value.
+- `cron = ["0 9,17 * * MON-FRI"]` expresses the same weekday calendar in cron
+  syntax. Set the time zone using `time_zone`. Temporal converts cron to
+  calendar or interval rules, and the provider preserves the configured cron
+  when the returned timing still matches.
 
-## Requirements
+[Temporal Schedule specification](https://docs.temporal.io/schedule#spec)
 
-- [Terraform](https://developer.hashicorp.com/terraform/downloads) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.24
+## Calendar exclusions and time bounds
 
-## Building the Provider
+`exclusions_json` skips times that match any of its calendars. It uses the
+same fields and defaults as `calendars_json` and the Schedule's `time_zone`.
+For example, this skips an 8 a.m. run on December 25 each year.
 
-1. Clone the repository
-1. Enter the repository directory
-1. Build the provider using the Go `install` command:
-
-```shell
-go install
+```hcl
+exclusions_json = jsonencode([{ month = [12], day_of_month = [25], hour = [8] }])
+start_at        = "2027-01-01T00:00:00Z"
+end_at          = "2027-12-31T23:59:59Z"
 ```
 
-## Adding Dependencies
+The optional `start_at` and `end_at` are absolute, inclusive RFC 3339 bounds.
+Temporal can automatically delete an expired Schedule. If it does and the
+resource is still in configuration, Terraform plans to recreate it. Remove
+the resource from configuration when the Schedule should stay retired.
 
-This provider uses [Go modules](https://github.com/golang/go/wiki/Modules).
-Please see the Go documentation for the most up to date information about using Go modules.
+## Time zone and overlap policy
 
-To add a new dependency `github.com/author/dependency` to your Terraform provider:
+`time_zone` defaults to `UTC`. Set `America/New_York` to interpret a calendar
+hour as New York local time. `overlap_policy` defaults to `Skip`, which skips a
+new run if an earlier one is active. `BufferOne` keeps one pending run and
+`AllowAll` permits concurrent runs.
 
-```shell
-go get github.com/author/dependency
-go mod tidy
+```bash
+terraform apply -var='time_zone=America/New_York' -var='overlap_policy=BufferOne'
 ```
 
-Then commit the changes to `go.mod` and `go.sum`.
+See [Temporal Schedule time zones and policies](https://docs.temporal.io/schedule#time-zones).
 
-## Using the Provider
+## Catch-up window and jitter
 
-Fill this in for each provider
+- `catchup_window = "10m"` lets Temporal start a missed action up to ten
+  minutes late. Omit it to use Temporal's default. The minimum is ten seconds.
+- `jitter = "2m"` adds up to two minutes of random delay to each scheduled
+  action. Omit it or set it to `"0s"` to disable jitter.
 
-## Developing the Provider
+Use Go duration strings such as `"30s"`, `"10m"`, or `"1h30m"`.
 
-If you wish to work on the provider, you'll first need [Go](http://www.golang.org) installed on your machine (see [Requirements](#requirements) above).
+## Limit scheduled actions
 
-To compile the provider, run `go install`. This will build the provider and put the provider binary in the `$GOPATH/bin` directory.
+Set `action_limit = 3` to give a Schedule a budget of three automatic
+Workflow starts. Manual triggers and backfills work independently of this
+budget. Temporal tracks the remaining actions. Routine Terraform applies
+preserve that counter, so consuming the budget does not cause drift.
 
-To generate or update documentation, run `make generate`.
+Changing `action_limit` sets a new budget for future automatic starts.
+Removing a previously configured limit allows unlimited starts. Import
+preserves the Schedule's existing budget until you configure a limit.
 
-In order to run the full suite of Acceptance tests, run `make testacc`.
+Temporal can automatically delete a Schedule after its budget runs out.
+Terraform plans to recreate it if its configuration is still present.
 
-*Note:* Acceptance tests create real resources, and often cost money to run.
+## Pause and resume
 
-```shell
-make testacc
+- Set `paused = true` to pause the Schedule or `paused = false` to resume it.
+  Applies reconcile the live pause state with this value, including after a
+  pause or resume in Temporal.
+- Omit `paused` to let Temporal and operators control the live pause state.
+  Removing `paused` from configuration and applying preserves the current
+  pause state. An imported Schedule starts with this behavior.
+- Set `start_paused = true` to create a Schedule paused while leaving
+  `paused` omitted. Changing `start_paused` only affects future creation.
+  If both are set, `paused` takes precedence at creation.
+
+## Workflow arguments
+
+Set the optional `workflow_args_json` resource attribute to a JSON array. Each
+element is one positional argument after the Workflow context. For example:
+
+```hcl
+workflow_args_json = jsonencode(["Ada", { count = 3 }])
+```
+
+Temporal stores the arguments on the Schedule action. Each scheduled or manually
+triggered run receives the same values until the Schedule is updated. An update
+changes inputs for future runs. A Workflow can still load changing data after it
+starts. Omit this field or use `jsonencode([])` for a Workflow with no arguments.
+
+The provider reads and writes standard Temporal JSON payloads. For import, it
+also reads Temporal's null payloads. Terraform stores the configured values in
+state, so use identifiers or references for data the Workflow should retrieve
+at runtime.
+
+## Import an existing Schedule
+
+Import uses the Schedule ID in the provider's configured Namespace. It supports
+calendars and intervals with a start-Workflow action. Temporal stores a
+canonical timing spec, so import represents an existing cron Schedule using
+its returned calendar or interval. Use the imported state to write matching
+Terraform configuration. Simple weekly calendars can be imported using the
+existing `hour`, `minute`, and `days_of_week` fields.
+Import writes time bounds in UTC and exclusions in canonical calendar JSON.
+
+Use the local binary setup below, then run these commands in
+`examples/schedule` with a fresh local Temporal server and empty Terraform state.
+The existing HCL describes the same Schedule.
+
+```bash
+temporal schedule create --schedule-id weekday-demo \
+  --workflow-id weekday-greeting --type Greeting --task-queue demo \
+  --cron '0 8 * * 1-5'
+
+terraform import temporalns_schedule.weekday weekday-demo
+terraform plan -detailed-exitcode
+```
+
+Import should report success. The plan should exit with status `0` and report
+`No changes`. To remove the disposable example Schedule, run `terraform destroy`.
+
+## AWS Lambda Worker Deployment Version
+
+Use `temporalns_worker_deployment` to create a Worker Deployment in the
+provider's Namespace. Reference its name from
+`temporalns_worker_deployment_version` so Terraform creates the parent before
+registering the Lambda version. Omit the name to generate
+`worker_deployment_` followed by six characters. Terraform stores the name in
+state. Pass that same name to the Worker's configuration before publishing the
+Lambda, and use the same Build ID in the Worker and its version resource.
+The version resource manages one scaling group named `default` with the AWS
+Lambda compute provider.
+
+```hcl
+resource "temporalns_worker_deployment" "worker" {}
+
+resource "temporalns_worker_deployment_version" "worker" {
+  deployment_name = temporalns_worker_deployment.worker.name
+  build_id        = "build-1"
+
+  scaling_group = {
+    lambda_function_arn = aws_lambda_function.worker.qualified_arn
+    invocation_role_arn = module.temporal_invocation.role_arn
+    external_id         = var.temporal_external_id
+    scale_up_cooloff_ms  = 150
+  }
+}
+```
+
+Omit `scale_up_cooloff_ms` or `scale_up_backlog_threshold` to use the server
+defaults. Changing either updates the scaling group in place. Import a
+Deployment by name and a version by `deployment_name/build_id`.
+
+```bash
+terraform import temporalns_worker_deployment.worker billing
+terraform import temporalns_worker_deployment_version.worker billing/build-1
+```
+
+### Manage the Current Version
+
+Use one `temporalns_worker_deployment_current` resource per Deployment to
+manage which Build ID receives new Workflows. Reference the registered
+version so Terraform sets the route after registration and clears it before
+deleting the version.
+
+```hcl
+resource "temporalns_worker_deployment_current" "worker" {
+  deployment_name  = temporalns_worker_deployment_version.worker.deployment_name
+  build_id         = temporalns_worker_deployment_version.worker.build_id
+  allow_no_pollers = true
+}
+```
+
+Set `allow_no_pollers` for Serverless Workers that can start from zero. Import
+an existing Current route by the Deployment name. Removing the routing
+resource clears the Current Version. Temporal still requires pinned
+Workflows to drain and pollers to stop before it deletes their version.
+
+## Try it locally
+
+Start a dev server with `temporal server start-dev`. From the provider worktree,
+build the binary and configure Terraform to load it:
+
+```bash
+mkdir -p bin
+go build -o bin/terraform-provider-temporal-ns .
+export TF_CLI_CONFIG_FILE="$PWD/bin/dev.tfrc"
+cat > "$TF_CLI_CONFIG_FILE" <<EOF_CONFIG
+provider_installation {
+  dev_overrides {
+    "chanric/temporal-ns" = "$PWD/bin"
+  }
+  direct {}
+}
+EOF_CONFIG
+cd examples/schedule
+terraform apply
+temporal schedule describe --schedule-id weekday-demo
+terraform destroy
+```
+
+After destroy, describing `weekday-demo` should report that it is missing.
+
+Terraform uses the local binary through `dev_overrides`, so skip
+`terraform init` for this example. On the study machine, use
+`mise exec terraform@1.17.3 -- terraform` if Terraform is available only
+through mise. For an API-key-enabled Temporal Cloud Namespace, set the
+namespace and endpoint in the provider block and supply `TEMPORAL_API_KEY`
+through the environment. You can also set the sensitive `api_key` input in the
+provider block. An explicit value overrides the environment, and a non-empty
+key enables TLS.
+
+For local development, leave `TEMPORAL_API_KEY` unset or set `api_key = ""` in
+the local provider block to suppress an inherited key.
+
+## Integration tests
+
+With Go, Terraform, and the Temporal CLI installed, run from the provider root:
+
+```bash
+go test -tags=integration ./integration -count=1 -v
+```
+
+The suite builds the provider, launches a local Temporal dev server on a
+temporary port, and runs Terraform with temporary local state. It checks
+create, drift after an external edit or delete, destroy, and import of a
+Schedule created directly through the Temporal SDK. Import must leave the
+following plan empty.
+
+Set `TF_ACC_TERRAFORM_PATH` or `TEMPORAL_CLI_PATH` if the respective binary
+is outside your PATH or you want to pin a specific version. On the study
+machine, use:
+
+```bash
+TF_ACC_TERRAFORM_PATH="$(mise where terraform@1.17.3)/terraform" \
+TEMPORAL_CLI_PATH="$HOME/.local/bin/temporal-study" \
+go test -tags=integration ./integration -count=1 -v
 ```
