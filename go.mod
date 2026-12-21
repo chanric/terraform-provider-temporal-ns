@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
-	go.temporal.io/api v1.63.5
+	go.temporal.io/api v1.64.6
 )
 
 require (
