@@ -24,11 +24,15 @@ import (
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
-const defaultScalingGroup = "default"
+const (
+	defaultScalingGroup = "default"
+	lambdaProviderType  = "aws-lambda"
+)
 
 var (
-	_ resource.ResourceWithConfigure   = &workerDeploymentVersionResource{}
-	_ resource.ResourceWithImportState = &workerDeploymentVersionResource{}
+	_ resource.ResourceWithConfigure      = &workerDeploymentVersionResource{}
+	_ resource.ResourceWithValidateConfig = &workerDeploymentVersionResource{}
+	_ resource.ResourceWithImportState    = &workerDeploymentVersionResource{}
 
 	publishedLambdaARNPattern = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:lambda:[a-z0-9-]+:[0-9]{12}:function:[a-zA-Z0-9_-]+:[1-9][0-9]*$`)
 	invocationRoleARNPattern  = regexp.MustCompile(`^arn:aws(?:-[a-z0-9-]+)?:iam::[0-9]{12}:role/[a-zA-Z0-9_+=,.@/-]+$`)
@@ -39,9 +43,10 @@ type workerDeploymentVersionResource struct {
 }
 
 type workerDeploymentVersionModel struct {
-	DeploymentName types.String             `tfsdk:"deployment_name"`
-	BuildID        types.String             `tfsdk:"build_id"`
-	ScalingGroup   *lambdaScalingGroupModel `tfsdk:"scaling_group"`
+	DeploymentName types.String               `tfsdk:"deployment_name"`
+	BuildID        types.String               `tfsdk:"build_id"`
+	ScalingGroup   *lambdaScalingGroupModel   `tfsdk:"scaling_group"`
+	CloudRun       *cloudRunScalingGroupModel `tfsdk:"cloud_run"`
 }
 
 type lambdaScalingGroupModel struct {
@@ -64,7 +69,7 @@ func (*workerDeploymentVersionResource) Metadata(_ context.Context, request reso
 
 func (*workerDeploymentVersionResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
-		Description: "A version in an existing Temporal Worker Deployment with one AWS Lambda scaling group.",
+		Description: "A version in an existing Temporal Worker Deployment with one AWS Lambda or Google Cloud Run scaling group.",
 		Attributes: map[string]schema.Attribute{
 			"deployment_name": schema.StringAttribute{
 				Required:      true,
@@ -73,12 +78,13 @@ func (*workerDeploymentVersionResource) Schema(_ context.Context, _ resource.Sch
 			},
 			"build_id": schema.StringAttribute{
 				Required:      true,
-				Description:   "Build ID configured in the published Lambda Worker. Changing it creates a different Temporal version.",
+				Description:   "Build ID configured in the deployed Worker. Changing it creates a different Temporal version.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
+			"cloud_run": cloudRunScalingGroupSchema(),
 			"scaling_group": schema.SingleNestedAttribute{
-				Required:    true,
-				Description: "The Temporal scaling group named default.",
+				Optional:    true,
+				Description: "The default Temporal scaling group for AWS Lambda. Set either scaling_group or cloud_run.",
 				Attributes: map[string]schema.Attribute{
 					"lambda_function_arn": schema.StringAttribute{
 						Required: true, Description: "Qualified ARN of a published AWS Lambda function version.",
@@ -103,6 +109,18 @@ func (*workerDeploymentVersionResource) Schema(_ context.Context, _ resource.Sch
 	}
 }
 
+func (*workerDeploymentVersionResource) ValidateConfig(ctx context.Context, request resource.ValidateConfigRequest, response *resource.ValidateConfigResponse) {
+	var lambdaGroup, cloudRunGroup types.Object
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("scaling_group"), &lambdaGroup)...)
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("cloud_run"), &cloudRunGroup)...)
+	if response.Diagnostics.HasError() || lambdaGroup.IsUnknown() || cloudRunGroup.IsUnknown() {
+		return
+	}
+	if lambdaGroup.IsNull() == cloudRunGroup.IsNull() {
+		response.Diagnostics.AddError("Invalid Temporal scaling group", "Set exactly one of scaling_group for AWS Lambda or cloud_run for Google Cloud Run.")
+	}
+}
+
 func (r *workerDeploymentVersionResource) Create(ctx context.Context, request resource.CreateRequest, response *resource.CreateResponse) {
 	var plannedVersion workerDeploymentVersionModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedVersion)...)
@@ -114,7 +132,7 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 		response.Diagnostics.AddError("Invalid Temporal version", "Set a non-empty deployment_name without slashes and a non-empty build_id.")
 		return
 	}
-	scalingGroup, err := plannedVersion.ScalingGroup.toComputeScalingGroup()
+	scalingGroup, err := plannedVersion.toComputeScalingGroup()
 	if err != nil {
 		response.Diagnostics.AddError("Invalid Temporal scaling group", err.Error())
 		return
@@ -135,28 +153,48 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 }
 
 func (r *workerDeploymentVersionResource) createVersion(ctx context.Context, versionRequest *workflowservice.CreateWorkerDeploymentVersionRequest) error {
-	return retryLambdaAccessDenied(ctx, func() error {
+	scalingGroup := versionRequest.GetComputeConfig().GetScalingGroups()[defaultScalingGroup]
+	return retryComputeAccessDenied(ctx, scalingGroup.GetProvider().GetType(), func() error {
 		_, err := r.workflowService.CreateWorkerDeploymentVersion(ctx, versionRequest)
 		return err
 	})
 }
 
-// retryLambdaAccessDenied retries call for about a minute while AWS denies Temporal access to the Lambda.
-// Temporal checks the invocation role when it saves a scaling group, and a role or policy created moments
-// earlier can be denied until IAM applies it.
-func retryLambdaAccessDenied(ctx context.Context, call func() error) error {
+// retryComputeAccessDenied retries the access check while IAM grants propagate.
+func retryComputeAccessDenied(ctx context.Context, providerType string, call func() error) error {
+	const maxRetryDelay = 32 * time.Second
+	retryBudget := 62 * time.Second
+	if providerType == cloudRunProviderType {
+		retryBudget = 3 * time.Minute
+	}
+
 	retryDelay := 2 * time.Second
 	for {
 		err := call()
-		if err == nil || retryDelay > 32*time.Second || !strings.Contains(err.Error(), "AccessDenied") {
+		if err == nil || retryBudget == 0 || !isComputeAccessDenied(providerType, err) {
 			return err
 		}
+		delay := min(retryDelay, retryBudget)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(retryDelay):
-			retryDelay *= 2
+		case <-time.After(delay):
+			retryBudget -= delay
+			retryDelay = min(retryDelay*2, maxRetryDelay)
 		}
+	}
+}
+
+func isComputeAccessDenied(providerType string, err error) bool {
+	message := err.Error()
+	switch providerType {
+	case lambdaProviderType:
+		return strings.Contains(message, "AccessDenied")
+	case cloudRunProviderType:
+		return strings.Contains(message, "PERMISSION_DENIED") || strings.Contains(message, "PermissionDenied") ||
+			strings.Contains(message, "status code 403") || strings.Contains(message, "Error 403")
+	default:
+		return false
 	}
 }
 
@@ -176,7 +214,7 @@ func (r *workerDeploymentVersionResource) Read(ctx context.Context, request reso
 		response.Diagnostics.AddError("Read Temporal Worker Deployment Version", err.Error())
 		return
 	}
-	stateVersion.ScalingGroup, err = lambdaScalingGroupFromCompute(scalingGroup)
+	err = stateVersion.setComputeScalingGroup(scalingGroup)
 	if err != nil {
 		response.Diagnostics.AddError("Read Temporal scaling group", err.Error())
 		return
@@ -190,7 +228,7 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 	if response.Diagnostics.HasError() {
 		return
 	}
-	scalingGroup, err := plannedVersion.ScalingGroup.toComputeScalingGroup()
+	scalingGroup, err := plannedVersion.toComputeScalingGroup()
 	if err != nil {
 		response.Diagnostics.AddError("Invalid Temporal scaling group", err.Error())
 		return
@@ -200,12 +238,11 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 		response.Diagnostics.AddError("Read Temporal scaling group before update", err.Error())
 		return
 	}
-	currentSettings, err := lambdaScalingGroupFromCompute(currentGroup)
+	paths, err := plannedVersion.updateMaskPaths(scalingGroup, currentGroup)
 	if err != nil {
 		response.Diagnostics.AddError("Read Temporal scaling group before update", err.Error())
 		return
 	}
-	paths := plannedVersion.ScalingGroup.updateMaskPaths(currentSettings)
 	if len(paths) == 0 {
 		response.Diagnostics.Append(response.State.Set(ctx, &plannedVersion)...)
 		return
@@ -221,7 +258,7 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 		},
 		RequestId: uuid.NewString(),
 	}
-	err = retryLambdaAccessDenied(ctx, func() error {
+	err = retryComputeAccessDenied(ctx, scalingGroup.GetProvider().GetType(), func() error {
 		_, err := r.workflowService.UpdateWorkerDeploymentVersionComputeConfig(ctx, updateRequest)
 		return err
 	})
@@ -283,6 +320,43 @@ func (*workerDeploymentVersionResource) ImportState(ctx context.Context, request
 	}
 	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("deployment_name"), deploymentName)...)
 	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("build_id"), buildID)...)
+}
+
+func (model workerDeploymentVersionModel) toComputeScalingGroup() (*computepb.ComputeConfigScalingGroup, error) {
+	if (model.ScalingGroup == nil) == (model.CloudRun == nil) {
+		return nil, fmt.Errorf("set exactly one of scaling_group for AWS Lambda or cloud_run for Google Cloud Run")
+	}
+	if model.CloudRun != nil {
+		return model.CloudRun.toComputeScalingGroup()
+	}
+	return model.ScalingGroup.toComputeScalingGroup()
+}
+
+func (model *workerDeploymentVersionModel) setComputeScalingGroup(group *computepb.ComputeConfigScalingGroup) error {
+	model.ScalingGroup = nil
+	model.CloudRun = nil
+
+	var err error
+	if group.GetProvider().GetType() == cloudRunProviderType {
+		model.CloudRun, err = cloudRunScalingGroupFromCompute(group)
+	} else {
+		model.ScalingGroup, err = lambdaScalingGroupFromCompute(group)
+	}
+	return err
+}
+
+func (model workerDeploymentVersionModel) updateMaskPaths(desiredGroup, currentGroup *computepb.ComputeConfigScalingGroup) ([]string, error) {
+	if desiredGroup.GetProvider().GetType() != currentGroup.GetProvider().GetType() {
+		return []string{"provider.type", "provider.details", "scaler.type", "scaler.details"}, nil
+	}
+	if model.CloudRun != nil {
+		return cloudRunUpdateMaskPaths(desiredGroup, currentGroup)
+	}
+	currentSettings, err := lambdaScalingGroupFromCompute(currentGroup)
+	if err != nil {
+		return nil, err
+	}
+	return model.ScalingGroup.updateMaskPaths(currentSettings), nil
 }
 
 func (model workerDeploymentVersionModel) deploymentVersion() *deploymentpb.WorkerDeploymentVersion {
@@ -347,15 +421,12 @@ func (model *lambdaScalingGroupModel) toComputeScalingGroup() (*computepb.Comput
 		}
 	}
 	return &computepb.ComputeConfigScalingGroup{
-		Provider: &computepb.ComputeProvider{Type: "aws-lambda", Details: details},
+		Provider: &computepb.ComputeProvider{Type: lambdaProviderType, Details: details},
 		Scaler:   &computepb.ComputeScaler{Type: "no-sync", Details: scalerDetails},
 	}, nil
 }
 
 func (model *lambdaScalingGroupModel) updateMaskPaths(current *lambdaScalingGroupModel) []string {
-	if current == nil {
-		return []string{"provider.type", "provider.details", "scaler.type", "scaler.details"}
-	}
 	var paths []string
 	if !model.LambdaFunctionARN.Equal(current.LambdaFunctionARN) ||
 		!model.InvocationRoleARN.Equal(current.InvocationRoleARN) || !model.ExternalID.Equal(current.ExternalID) {
@@ -374,7 +445,7 @@ func lambdaScalingGroupFromCompute(group *computepb.ComputeConfigScalingGroup) (
 	}
 	provider := group.GetProvider()
 	scaler := group.GetScaler()
-	if provider.GetType() != "aws-lambda" || provider.GetDetails() == nil || scaler.GetType() != "no-sync" ||
+	if provider.GetType() != lambdaProviderType || provider.GetDetails() == nil || scaler.GetType() != "no-sync" ||
 		len(group.GetTaskQueueTypes()) != 0 || provider.GetNexusEndpoint() != "" {
 		return nil, fmt.Errorf("expected the default AWS Lambda scaling group with the no-sync scaler and no Task Queue type filter")
 	}

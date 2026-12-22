@@ -169,6 +169,8 @@ type deploymentVersionTestService struct {
 	deploymentName          string
 	currentBuildID          string
 	versionCreateDenials    []string
+	versionUpdateDenial     string
+	pendingVersionUpdateID  string
 	drainFirstVersionDelete bool
 	pendingVersionCreateID  string
 	config                  *computepb.ComputeConfig
@@ -308,6 +310,19 @@ func (s *deploymentVersionTestService) UpdateWorkerDeploymentVersionComputeConfi
 	if s.config == nil || !validTestVersion(request.GetNamespace(), s.deploymentName, request.GetDeploymentVersion()) {
 		return nil, serviceerror.NewNotFound("Worker Deployment Version not found")
 	}
+	if request.GetRequestId() == "" {
+		return nil, serviceerror.NewInvalidArgument("Worker Deployment Version update request is missing a request ID")
+	}
+	if s.pendingVersionUpdateID != "" && s.pendingVersionUpdateID != request.GetRequestId() {
+		return nil, serviceerror.NewInvalidArgument("retry must keep the same request ID")
+	}
+	if s.versionUpdateDenial != "" {
+		denial := s.versionUpdateDenial
+		s.versionUpdateDenial = ""
+		s.pendingVersionUpdateID = request.GetRequestId()
+		return nil, serviceerror.NewFailedPrecondition(denial)
+	}
+	s.pendingVersionUpdateID = ""
 	update := request.GetComputeConfigScalingGroups()["default"]
 	if len(request.GetComputeConfigScalingGroups()) != 1 ||
 		!slices.Equal(update.GetUpdateMask().GetPaths(), []string{"scaler.details"}) {

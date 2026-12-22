@@ -189,7 +189,37 @@ terraform import temporalns_worker_deployment.worker billing
 terraform import temporalns_worker_deployment_version.worker billing/build-1
 ```
 
-### Manage the Current Version
+## Google Cloud Run Worker Deployment Version
+
+Use `cloud_run` on the same Worker Deployment Version resource to register an
+existing Cloud Run Worker Pool. The pool belongs to one Build ID. The invoker
+service account is the Google identity Temporal impersonates to read and
+resize the pool.
+
+```hcl
+resource "temporalns_worker_deployment_version" "cloud_run" {
+  deployment_name = temporalns_worker_deployment.worker.name
+  build_id        = "build-1"
+
+  cloud_run = {
+    project_id              = google_cloud_run_v2_worker_pool.worker.project
+    region                  = google_cloud_run_v2_worker_pool.worker.location
+    worker_pool             = google_cloud_run_v2_worker_pool.worker.name
+    invoker_service_account = google_service_account.invoker.email
+    min_instances           = 0
+    max_instances           = 1
+    initial_instances       = 0
+  }
+}
+```
+
+Omitted scaling fields use Temporal's defaults. Terraform manages the scaling
+settings on the Temporal version. Temporal manages the live instance count in
+Cloud Run.
+
+[Temporal Cloud Run deployment guide](https://docs.temporal.io/production-deployment/worker-deployments/serverless-workers/cloud-run)
+
+## Manage the Current Version
 
 Use one `temporalns_worker_deployment_current` resource per Deployment to
 manage which Build ID receives new Workflows. Reference the registered
