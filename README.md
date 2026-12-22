@@ -234,8 +234,9 @@ resource "temporalns_worker_deployment_current" "worker" {
 }
 ```
 
-Set `allow_no_pollers` for Serverless Workers that can start from zero. Import
-an existing Current route by the Deployment name. Removing the routing
+Set `allow_no_pollers` for Serverless Workers that can start from zero. When the
+Current Version is serving work, promotion waits up to five minutes for the new
+version's Workers to poll the same Task Queues. Import an existing Current route by the Deployment name. Removing the routing
 resource clears the Current Version. Temporal still requires pinned
 Workflows to drain and pollers to stop before it deletes their version.
 

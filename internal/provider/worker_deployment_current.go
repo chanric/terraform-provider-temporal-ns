@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -33,7 +34,8 @@ func (*workerDeploymentCurrentResource) Metadata(_ context.Context, request reso
 
 func (*workerDeploymentCurrentResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
-		Description: "Manages the Current Version of a Temporal Worker Deployment. Use one resource per Deployment.",
+		Description: "Manages the Current Version of a Temporal Worker Deployment. Use one resource per Deployment. " +
+			"Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.",
 		Attributes: map[string]schema.Attribute{
 			"deployment_name": schema.StringAttribute{
 				Required: true, Description: "Name of the Worker Deployment.",
@@ -145,7 +147,25 @@ func (r *workerDeploymentCurrentResource) describeDeployment(ctx context.Context
 	})
 }
 
+// applyCurrentVersion promotes a version. Temporal refuses while the version has yet to poll a Task Queue that
+// the Current Version is serving, so it retries to give a newly registered version time to start its Workers.
 func (r *workerDeploymentCurrentResource) applyCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	for {
+		err := r.setCurrentVersion(ctx, routing)
+		if err == nil || !strings.Contains(err.Error(), "missing active task queues") {
+			return err
+		}
+		select {
+		case <-deadline.Done():
+			return err
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (r *workerDeploymentCurrentResource) setCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
 	deploymentName, buildID := routing.DeploymentName.ValueString(), routing.BuildID.ValueString()
 	if !validWorkerDeploymentName(deploymentName) || strings.TrimSpace(buildID) == "" {
 		return serviceerror.NewInvalidArgument("Set a valid deployment_name and a non-empty build_id.")
