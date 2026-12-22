@@ -59,14 +59,22 @@ func (model scheduleModel) scheduleTiming() (client.ScheduleSpec, error) {
 	}
 	scheduleSpec.Calendars = calendars
 	for _, value := range model.Intervals.Elements() {
-		interval, err := parseInterval(value.(types.String).ValueString())
+		text, ok := value.(types.String)
+		if !ok {
+			return scheduleSpec, fmt.Errorf("intervals must contain strings")
+		}
+		interval, err := parseInterval(text.ValueString())
 		if err != nil {
 			return scheduleSpec, err
 		}
 		scheduleSpec.Intervals = append(scheduleSpec.Intervals, interval)
 	}
 	for _, value := range model.Cron.Elements() {
-		expression := strings.TrimSpace(value.(types.String).ValueString())
+		text, ok := value.(types.String)
+		if !ok {
+			return scheduleSpec, fmt.Errorf("cron must contain strings")
+		}
+		expression := strings.TrimSpace(text.ValueString())
 		if expression == "" || strings.HasPrefix(expression, "TZ=") || strings.HasPrefix(expression, "CRON_TZ=") {
 			return scheduleSpec, fmt.Errorf("cron expressions must be non-empty and use the resource's time_zone")
 		}
@@ -376,7 +384,7 @@ func readCanonicalCronTiming(ctx context.Context, scheduleHandle client.Schedule
 		return nil, err
 	}
 	if description.Schedule.Spec == nil {
-		return nil, fmt.Errorf("Temporal did not return a Schedule spec")
+		return nil, fmt.Errorf("the Schedule Temporal returned has no spec")
 	}
 	return canonicalTiming(*description.Schedule.Spec).snapshot(), nil
 }

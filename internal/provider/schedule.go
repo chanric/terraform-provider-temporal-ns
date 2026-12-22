@@ -441,8 +441,8 @@ func (m scheduleModel) calendar() (client.ScheduleCalendarSpec, error) {
 		Minute: []client.ScheduleRange{{Start: int(minute)}},
 	}
 	for _, dayOfWeekValue := range dayOfWeekValues {
-		day := dayOfWeekValue.(types.Int64)
-		if day.IsNull() || day.IsUnknown() || day.ValueInt64() < 0 || day.ValueInt64() > 6 {
+		day, ok := dayOfWeekValue.(types.Int64)
+		if !ok || day.IsNull() || day.IsUnknown() || day.ValueInt64() < 0 || day.ValueInt64() > 6 {
 			return client.ScheduleCalendarSpec{}, fmt.Errorf("days_of_week must contain integers from 0 to 6")
 		}
 		calendarSpec.DayOfWeek = append(calendarSpec.DayOfWeek, client.ScheduleRange{Start: int(day.ValueInt64())})

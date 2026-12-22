@@ -454,7 +454,7 @@ func lambdaScalingGroupFromCompute(group *computepb.ComputeConfigScalingGroup) (
 		return nil, fmt.Errorf("decode AWS Lambda compute configuration: %w", err)
 	}
 	if details.FunctionARN == "" || details.InvocationRoleARN == "" || details.ExternalID == "" {
-		return nil, fmt.Errorf("Temporal did not return the Lambda ARN, invocation role ARN, and External ID")
+		return nil, fmt.Errorf("the scaling group Temporal returned is missing the Lambda ARN, invocation role ARN, or External ID")
 	}
 	model := &lambdaScalingGroupModel{
 		LambdaFunctionARN: types.StringValue(details.FunctionARN), InvocationRoleARN: types.StringValue(details.InvocationRoleARN),

@@ -41,12 +41,12 @@ func workflowArgsFromPayloads(arguments []any) (jsontypes.Normalized, error) {
 	for index, argument := range arguments {
 		payload, ok := argument.(*commonpb.Payload)
 		if !ok || payload == nil {
-			return jsontypes.NewNormalizedNull(), fmt.Errorf("Workflow argument %d did not contain a Temporal payload", index+1)
+			return jsontypes.NewNormalizedNull(), fmt.Errorf("argument %d of the Workflow did not contain a Temporal payload", index+1)
 		}
 		switch string(payload.GetMetadata()[converter.MetadataEncoding]) {
 		case converter.MetadataEncodingJSON:
 			if !json.Valid(payload.GetData()) {
-				return jsontypes.NewNormalizedNull(), fmt.Errorf("Workflow argument %d contains invalid JSON", index+1)
+				return jsontypes.NewNormalizedNull(), fmt.Errorf("argument %d of the Workflow contains invalid JSON", index+1)
 			}
 			decoder := json.NewDecoder(bytes.NewReader(payload.GetData()))
 			decoder.UseNumber()
@@ -58,7 +58,7 @@ func workflowArgsFromPayloads(arguments []any) (jsontypes.Normalized, error) {
 		case converter.MetadataEncodingNil:
 			decodedArguments = append(decodedArguments, nil)
 		default:
-			return jsontypes.NewNormalizedNull(), fmt.Errorf("Workflow argument %d uses an unsupported payload encoding", index+1)
+			return jsontypes.NewNormalizedNull(), fmt.Errorf("argument %d of the Workflow uses an unsupported payload encoding", index+1)
 		}
 	}
 	encodedArguments, err := json.Marshal(decodedArguments)

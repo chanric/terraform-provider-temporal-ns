@@ -1,0 +1,18 @@
+---
+page_title: "Temporal Namespace Provider"
+description: |-
+  Manage Schedules and Worker Deployments in a Temporal Namespace.
+---
+
+# Temporal Namespace Provider
+
+Use this provider to manage Schedules and Worker Deployments through the Temporal Workflow Service.
+
+## Example Usage
+
+{{ tffile "examples/provider/provider.tf" }}
+
+For Temporal Cloud, set the endpoint and namespace for your deployment and supply
+the API key through the `TEMPORAL_API_KEY` environment variable.
+
+{{ .SchemaMarkdown | trimspace }}

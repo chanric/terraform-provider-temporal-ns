@@ -128,7 +128,7 @@ func (model *cloudRunScalingGroupModel) scalerPayload() (*commonpb.Payload, erro
 	for key, value := range model.scalerIntegerFields() {
 		if !value.IsNull() {
 			if value.ValueInt64() < 0 {
-				return nil, fmt.Errorf("Cloud Run scaler setting %q must be non-negative", key)
+				return nil, fmt.Errorf("scaler setting %q must be non-negative", key)
 			}
 			details[key] = value.ValueInt64()
 		}
@@ -163,7 +163,7 @@ func cloudRunScalingGroupFromCompute(group *computepb.ComputeConfigScalingGroup)
 		return nil, fmt.Errorf("decode Cloud Run compute configuration: %w", err)
 	}
 	if details.ProjectID == "" || details.Region == "" || details.WorkerPool == "" || details.ServiceAccount == "" {
-		return nil, fmt.Errorf("Temporal did not return the Cloud Run project, region, Worker Pool name, and invoker service account")
+		return nil, fmt.Errorf("the scaling group Temporal returned is missing the Cloud Run project, region, Worker Pool name, or invoker service account")
 	}
 
 	model := &cloudRunScalingGroupModel{
@@ -196,7 +196,7 @@ func cloudRunScalingGroupFromCompute(group *computepb.ComputeConfigScalingGroup)
 			}
 			*integerFields[key] = types.Int64Value(integerValue)
 		default:
-			return nil, fmt.Errorf("Cloud Run scaler setting %q is not supported", key)
+			return nil, fmt.Errorf("scaler setting %q is not supported", key)
 		}
 	}
 	return model, nil
