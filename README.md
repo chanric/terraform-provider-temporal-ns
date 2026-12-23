@@ -1,26 +1,42 @@
 # Temporal Namespace Terraform provider
 
-Prototype a namespace-scoped Schedule resource using the Temporal Workflow Service.
-The Schedule resource starts a Workflow on one Task Queue using a weekly
-calendar, richer calendars, elapsed-time intervals, or cron expressions.
+Manage Schedules and Worker Deployments inside a Temporal Namespace. The
+provider talks to the Namespace through the Temporal Workflow Service, so it
+works with Temporal Cloud and self-hosted Temporal. To manage Temporal Cloud
+itself, such as Namespaces and users, use the
+[Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
 
-## Plan
+| Resource | Manages |
+| --- | --- |
+| [`temporalns_schedule`](docs/resources/schedule.md) | A Schedule that starts a Workflow. |
+| [`temporalns_worker_deployment`](docs/resources/worker_deployment.md) | A Worker Deployment. |
+| [`temporalns_worker_deployment_version`](docs/resources/worker_deployment_version.md) | A Build ID that runs on AWS Lambda or Google Cloud Run. |
+| [`temporalns_worker_deployment_current`](docs/resources/worker_deployment_current.md) | Which Build ID receives new Workflows. |
 
-1. **Provider configuration.** Follow the official provider's `endpoint` and
-   optional sensitive `api_key` naming. An explicit key takes precedence over
-   the environment fallback. Require the Temporal frontend `endpoint` and the
-   existing `namespace` in the provider block. Use `TEMPORAL_API_KEY` for the
-   Workflow Service, with TLS when sending a key. Support local development
-   without credentials. The
-   [official provider](https://github.com/temporalio/terraform-provider-temporalcloud/blob/main/internal/provider/provider.go#L39-L129)
-   connects to Cloud Ops and uses `TEMPORAL_CLOUD_API_KEY`.
-2. **First lifecycle milestone.** Create one Schedule in a local Namespace and
-   describe it to verify its Workflow target and calendar. Destroy it and
-   confirm that Temporal reports it missing. Repeat in an API-key-enabled test
-   Namespace using a namespace-scoped credential. Keep the Read operation so
-   Terraform can refresh state and recognize a Schedule that has been deleted.
-3. **Follow-up.** Verify in-place changes and clean plans after create and
-   update. Add plan-time validation for Schedule inputs.
+## Use the provider
+
+```hcl
+terraform {
+  required_providers {
+    temporalns = {
+      source = "chanric/temporal-ns"
+    }
+  }
+}
+
+provider "temporalns" {
+  endpoint  = "my-namespace.a1b2c.tmprl.cloud:7233"
+  namespace = "my-namespace.a1b2c"
+}
+```
+
+Supply an API key through the `TEMPORAL_API_KEY` environment variable or the
+sensitive `api_key` input, which takes precedence. A non-empty key enables TLS.
+For a local server without authentication, leave `TEMPORAL_API_KEY` unset or
+set `api_key = ""`. Client certificates (mTLS) aren't supported.
+
+For complete AWS Lambda and Google Cloud Run deployments in Terraform and
+Pulumi, see [temporalns-examples](https://github.com/chanric/temporalns-examples).
 
 ## Schedule timing
 
@@ -136,7 +152,7 @@ Terraform configuration. Simple weekly calendars can be imported using the
 existing `hour`, `minute`, and `days_of_week` fields.
 Import writes time bounds in UTC and exclusions in canonical calendar JSON.
 
-Use the local binary setup below, then run these commands in
+Set up a [local build](#run-a-local-build), then run these commands in
 `examples/schedule` with a fresh local Temporal server and empty Terraform state.
 The existing HCL describes the same Schedule.
 
@@ -175,7 +191,7 @@ resource "temporalns_worker_deployment_version" "worker" {
     lambda_function_arn = aws_lambda_function.worker.qualified_arn
     invocation_role_arn = module.temporal_invocation.role_arn
     external_id         = var.temporal_external_id
-    scale_up_cooloff_ms  = 150
+    scale_up_cooloff_ms = 150
   }
 }
 ```
@@ -236,13 +252,14 @@ resource "temporalns_worker_deployment_current" "worker" {
 
 Set `allow_no_pollers` for Serverless Workers that can start from zero. When the
 Current Version is serving work, promotion waits up to five minutes for the new
-version's Workers to poll the same Task Queues. Import an existing Current route by the Deployment name. Removing the routing
-resource clears the Current Version. Temporal still requires pinned
-Workflows to drain and pollers to stop before it deletes their version.
+version's Workers to poll the same Task Queues. Import an existing Current
+route by the Deployment name. Removing the routing resource clears the Current
+Version. Temporal still requires pinned Workflows to drain and pollers to stop
+before it deletes their version.
 
-## Try it locally
+## Run a local build
 
-Start a dev server with `temporal server start-dev`. From the provider worktree,
+Start a dev server with `temporal server start-dev`. From the repo root,
 build the binary and configure Terraform to load it:
 
 ```bash
@@ -266,20 +283,11 @@ terraform destroy
 After destroy, describing `weekday-demo` should report that it is missing.
 
 Terraform uses the local binary through `dev_overrides`, so skip
-`terraform init` for this example. On the study machine, use
-`mise exec terraform@1.17.3 -- terraform` if Terraform is available only
-through mise. For an API-key-enabled Temporal Cloud Namespace, set the
-namespace and endpoint in the provider block and supply `TEMPORAL_API_KEY`
-through the environment. You can also set the sensitive `api_key` input in the
-provider block. An explicit value overrides the environment, and a non-empty
-key enables TLS.
-
-For local development, leave `TEMPORAL_API_KEY` unset or set `api_key = ""` in
-the local provider block to suppress an inherited key.
+`terraform init` for this example.
 
 ## Integration tests
 
-With Go, Terraform, and the Temporal CLI installed, run from the provider root:
+With Go, Terraform, and the Temporal CLI installed, run from the repo root:
 
 ```bash
 go test -tags=integration ./integration -count=1 -v
@@ -292,11 +300,8 @@ Schedule created directly through the Temporal SDK. Import must leave the
 following plan empty.
 
 Set `TF_ACC_TERRAFORM_PATH` or `TEMPORAL_CLI_PATH` if the respective binary
-is outside your PATH or you want to pin a specific version. On the study
-machine, use:
+is outside your PATH or you want to pin a specific version.
 
-```bash
-TF_ACC_TERRAFORM_PATH="$(mise where terraform@1.17.3)/terraform" \
-TEMPORAL_CLI_PATH="$HOME/.local/bin/temporal-study" \
-go test -tags=integration ./integration -count=1 -v
-```
+## License
+
+[MPL-2.0](LICENSE)

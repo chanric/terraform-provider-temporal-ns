@@ -1,0 +1,1 @@
+terraform import temporalns_schedule.weekday weekday-greeting

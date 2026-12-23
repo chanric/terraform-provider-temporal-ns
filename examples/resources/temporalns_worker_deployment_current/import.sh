@@ -1,0 +1,1 @@
+terraform import temporalns_worker_deployment_current.worker billing
