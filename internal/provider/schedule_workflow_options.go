@@ -2,11 +2,13 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -313,6 +315,30 @@ func searchAttributesFromJSON(value jsontypes.Normalized, attribute string) (tem
 		}
 	}
 	return temporal.NewSearchAttributes(updates...), nil
+}
+
+// retryUnknownSearchAttribute retries for up to 30 seconds while Temporal doesn't recognize a search attribute.
+// Temporal checks names against a cache, which takes a few seconds to include a newly registered one.
+func retryUnknownSearchAttribute(ctx context.Context, call func() error) error {
+	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		err := call()
+		if err == nil || !isUnknownSearchAttribute(err) {
+			return err
+		}
+		select {
+		case <-deadline.Done():
+			return err
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func isUnknownSearchAttribute(err error) bool {
+	message := err.Error()
+	return strings.Contains(message, "has no mapping defined for search attribute") ||
+		(strings.Contains(message, "search attribute ") && strings.Contains(message, " is not defined"))
 }
 
 func parseJSONObject(value jsontypes.Normalized, attribute string) (map[string]json.RawMessage, error) {

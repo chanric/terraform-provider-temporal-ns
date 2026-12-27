@@ -167,8 +167,9 @@ Omit a field to leave a value set outside Terraform alone. Removing a field that
 Terraform managed clears it.
 
 `search_attributes_json` labels the Schedule itself, so you can find it when
-listing Schedules. Each search attribute must already be registered in the
-Namespace. Use lists of strings for `KeywordList` and RFC 3339 text for
+listing Schedules. Each search attribute must be registered in the
+Namespace, which can happen in the same apply. If Temporal doesn't recognize a
+name, Terraform retries for up to 30 seconds before failing. Use lists of strings for `KeywordList` and RFC 3339 text for
 `Datetime`.
 
 ## Import an existing Schedule

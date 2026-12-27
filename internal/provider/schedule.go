@@ -207,15 +207,20 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 	if !plannedScheduleModel.Paused.IsNull() {
 		paused = plannedScheduleModel.Paused.ValueBool()
 	}
-	scheduleHandle, err := r.scheduleClient.Create(ctx, client.ScheduleOptions{
-		ID:                    plannedScheduleModel.ScheduleID.ValueString(),
-		Spec:                  scheduleSpec,
-		Action:                workflowAction,
-		Overlap:               schedulePolicies.Overlap,
-		CatchupWindow:         schedulePolicies.CatchupWindow,
-		TypedSearchAttributes: searchAttributes,
-		Paused:                paused,
-		RemainingActions:      int(plannedScheduleModel.ActionLimit.ValueInt64()),
+	var scheduleHandle client.ScheduleHandle
+	err = retryUnknownSearchAttribute(ctx, func() error {
+		var err error
+		scheduleHandle, err = r.scheduleClient.Create(ctx, client.ScheduleOptions{
+			ID:                    plannedScheduleModel.ScheduleID.ValueString(),
+			Spec:                  scheduleSpec,
+			Action:                workflowAction,
+			Overlap:               schedulePolicies.Overlap,
+			CatchupWindow:         schedulePolicies.CatchupWindow,
+			TypedSearchAttributes: searchAttributes,
+			Paused:                paused,
+			RemainingActions:      int(plannedScheduleModel.ActionLimit.ValueInt64()),
+		})
+		return err
 	})
 	if err != nil {
 		response.Diagnostics.AddError("Create Temporal Schedule", err.Error())
@@ -345,7 +350,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 		return
 	}
 	scheduleHandle := r.scheduleClient.GetHandle(ctx, plannedScheduleModel.ScheduleID.ValueString())
-	err = scheduleHandle.Update(ctx, client.ScheduleUpdateOptions{
+	updateOptions := client.ScheduleUpdateOptions{
 		DoUpdate: func(updateInput client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
 			currentSchedule := updateInput.Description.Schedule
 			currentWorkflowAction, err := supportedWorkflowAction(currentSchedule)
@@ -389,7 +394,8 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			}
 			return scheduleUpdate, nil
 		},
-	})
+	}
+	err = retryUnknownSearchAttribute(ctx, func() error { return scheduleHandle.Update(ctx, updateOptions) })
 	if err != nil {
 		response.Diagnostics.AddError("Update Temporal Schedule", err.Error())
 		return

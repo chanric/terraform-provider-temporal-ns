@@ -701,7 +701,9 @@ func startTemporal(t *testing.T, temporalBinary string) (string, client.Client) 
 		t.Fatal(err)
 	}
 	defer logFile.Close()
-	server := exec.Command(temporalBinary, "server", "start-dev", "--ip", "127.0.0.1", "--port", port, "--headless")
+	server := exec.Command(temporalBinary, "server", "start-dev", "--ip", "127.0.0.1", "--port", port, "--headless",
+		// Production servers cache search attributes. The dev server doesn't by default.
+		"--dynamic-config-value", "system.forceSearchAttributesCacheRefreshOnRead=false")
 	server.Stdout = logFile
 	server.Stderr = logFile
 	if err := server.Start(); err != nil {

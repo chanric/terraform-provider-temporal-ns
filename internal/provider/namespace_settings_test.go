@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -164,4 +165,33 @@ func (c *searchAttributeClient) ListSearchAttributes(context.Context, *operators
 func (c *searchAttributeClient) AddSearchAttributes(context.Context, *operatorservice.AddSearchAttributesRequest, ...grpc.CallOption) (*operatorservice.AddSearchAttributesResponse, error) {
 	c.adds++
 	return &operatorservice.AddSearchAttributesResponse{}, c.addErrors[c.adds-1]
+}
+
+func TestRetryUnknownSearchAttribute(t *testing.T) {
+	noMapping := serviceerror.NewInvalidArgument("Namespace default has no mapping defined for search attribute Team")
+	notDefined := serviceerror.NewInvalidArgument("search attribute Team is not defined")
+	other := serviceerror.NewInvalidArgument("invalid schedule spec")
+	for _, testCase := range []struct {
+		name     string
+		errs     []error
+		wantErr  error
+		wantWait time.Duration
+	}{
+		{name: "waits for the cache", errs: []error{noMapping, notDefined, nil}, wantWait: time.Second},
+		{name: "returns other errors at once", errs: []error{other}, wantErr: other},
+		{name: "gives up on a name that never appears", errs: []error{noMapping}, wantErr: noMapping, wantWait: 30 * time.Second},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start, calls := time.Now(), 0
+				err := retryUnknownSearchAttribute(t.Context(), func() error {
+					calls++
+					return testCase.errs[min(calls, len(testCase.errs))-1]
+				})
+				if waited := time.Since(start); err != testCase.wantErr || waited != testCase.wantWait {
+					t.Errorf("got %v after %s, want %v after %s", err, waited, testCase.wantErr, testCase.wantWait)
+				}
+			})
+		})
+	}
 }

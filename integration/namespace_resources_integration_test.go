@@ -372,6 +372,32 @@ locals {
 		runTerraform(0, "destroy", "-auto-approve")
 	})
 
+	t.Run("ScheduleWithNewSearchAttribute", func(t *testing.T) {
+		runTerraform := configure(t, `
+variable "names" { type = set(string) }
+resource "temporalns_search_attribute" "test" {
+  for_each = var.names
+  name     = each.key
+  type     = "Keyword"
+}
+resource "temporalns_schedule" "test" {
+  schedule_id                     = "integration-new-attribute"
+  workflow_id                     = "integration-new-attribute"
+  workflow_type                   = "Greeting"
+  task_queue                      = "integration-new-attribute"
+  intervals                       = ["24h"]
+  search_attributes_json          = jsonencode({ for name, attribute in temporalns_search_attribute.test : name => "a" })
+  workflow_search_attributes_json = jsonencode({ for name, attribute in temporalns_search_attribute.test : name => "b" })
+}
+`)
+		// The first apply creates the Schedule and the second updates it, each with an attribute added in the same apply.
+		for _, names := range []string{`-var=names=["NewOne"]`, `-var=names=["NewOne","NewTwo"]`} {
+			runTerraform(0, "apply", "-auto-approve", names)
+			runTerraform(0, "plan", "-detailed-exitcode", names)
+		}
+		runTerraform(0, "destroy", "-auto-approve", `-var=names=["NewOne","NewTwo"]`)
+	})
+
 	t.Run("WorkerDeploymentRamping", func(t *testing.T) {
 		const deploymentName = "integration-ramping"
 		service := temporalClient.WorkflowService()
