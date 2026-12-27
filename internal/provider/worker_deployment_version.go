@@ -39,7 +39,7 @@ var (
 )
 
 type workerDeploymentVersionResource struct {
-	workerDeploymentConnection
+	workflowServiceConnection
 }
 
 type workerDeploymentVersionModel struct {
@@ -47,6 +47,7 @@ type workerDeploymentVersionModel struct {
 	BuildID        types.String               `tfsdk:"build_id"`
 	ScalingGroup   *lambdaScalingGroupModel   `tfsdk:"scaling_group"`
 	CloudRun       *cloudRunScalingGroupModel `tfsdk:"cloud_run"`
+	Metadata       map[string]types.String    `tfsdk:"metadata"`
 }
 
 type lambdaScalingGroupModel struct {
@@ -82,6 +83,10 @@ func (*workerDeploymentVersionResource) Schema(_ context.Context, _ resource.Sch
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"cloud_run": cloudRunScalingGroupSchema(),
+			"metadata": schema.MapAttribute{
+				Optional: true, ElementType: types.StringType,
+				Description: "Text values to attach to the version, such as a commit or a release URL. Entries with other keys are left alone.",
+			},
 			"scaling_group": schema.SingleNestedAttribute{
 				Optional:    true,
 				Description: "The default Temporal scaling group for AWS Lambda. Set either scaling_group or cloud_run.",
@@ -149,6 +154,9 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 		response.Diagnostics.AddError("Create Temporal Worker Deployment Version", err.Error())
 		return
 	}
+	if err := r.updateMetadata(ctx, plannedVersion, nil); err != nil {
+		response.Diagnostics.AddError("Set Temporal Worker Deployment Version metadata", err.Error())
+	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedVersion)...)
 }
 
@@ -204,7 +212,7 @@ func (r *workerDeploymentVersionResource) Read(ctx context.Context, request reso
 	if response.Diagnostics.HasError() {
 		return
 	}
-	scalingGroup, err := r.describeScalingGroup(ctx, stateVersion)
+	versionInfo, err := r.describeVersion(ctx, stateVersion)
 	var notFound *serviceerror.NotFound
 	if errors.As(err, &notFound) {
 		response.State.RemoveResource(ctx)
@@ -214,18 +222,29 @@ func (r *workerDeploymentVersionResource) Read(ctx context.Context, request reso
 		response.Diagnostics.AddError("Read Temporal Worker Deployment Version", err.Error())
 		return
 	}
+	scalingGroup, err := defaultScalingGroupFromVersion(versionInfo)
+	if err != nil {
+		response.Diagnostics.AddError("Read Temporal scaling group", err.Error())
+		return
+	}
 	err = stateVersion.setComputeScalingGroup(scalingGroup)
 	if err != nil {
 		response.Diagnostics.AddError("Read Temporal scaling group", err.Error())
 		return
 	}
+	stateVersion.Metadata = refreshVersionMetadata(stateVersion.Metadata, versionInfo.GetMetadata())
 	response.Diagnostics.Append(response.State.Set(ctx, &stateVersion)...)
 }
 
 func (r *workerDeploymentVersionResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
-	var plannedVersion workerDeploymentVersionModel
+	var plannedVersion, stateVersion workerDeploymentVersionModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedVersion)...)
+	response.Diagnostics.Append(request.State.Get(ctx, &stateVersion)...)
 	if response.Diagnostics.HasError() {
+		return
+	}
+	if err := r.updateMetadata(ctx, plannedVersion, stateVersion.Metadata); err != nil {
+		response.Diagnostics.AddError("Update Temporal Worker Deployment Version metadata", err.Error())
 		return
 	}
 	scalingGroup, err := plannedVersion.toComputeScalingGroup()
@@ -366,15 +385,24 @@ func (model workerDeploymentVersionModel) deploymentVersion() *deploymentpb.Work
 	}
 }
 
-func (r *workerDeploymentVersionResource) describeScalingGroup(ctx context.Context, model workerDeploymentVersionModel) (*computepb.ComputeConfigScalingGroup, error) {
+func (r *workerDeploymentVersionResource) describeVersion(ctx context.Context, model workerDeploymentVersionModel) (*deploymentpb.WorkerDeploymentVersionInfo, error) {
 	response, err := r.workflowService.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
 		Namespace:         r.namespace,
 		DeploymentVersion: model.deploymentVersion(),
 	})
+	return response.GetWorkerDeploymentVersionInfo(), err
+}
+
+func (r *workerDeploymentVersionResource) describeScalingGroup(ctx context.Context, model workerDeploymentVersionModel) (*computepb.ComputeConfigScalingGroup, error) {
+	versionInfo, err := r.describeVersion(ctx, model)
 	if err != nil {
 		return nil, err
 	}
-	scalingGroups := response.GetWorkerDeploymentVersionInfo().GetComputeConfig().GetScalingGroups()
+	return defaultScalingGroupFromVersion(versionInfo)
+}
+
+func defaultScalingGroupFromVersion(versionInfo *deploymentpb.WorkerDeploymentVersionInfo) (*computepb.ComputeConfigScalingGroup, error) {
+	scalingGroups := versionInfo.GetComputeConfig().GetScalingGroups()
 	scalingGroup, hasDefault := scalingGroups[defaultScalingGroup]
 	if len(scalingGroups) > 1 || (len(scalingGroups) == 1 && !hasDefault) {
 		return nil, fmt.Errorf("expected the Temporal version to have only the default scaling group")

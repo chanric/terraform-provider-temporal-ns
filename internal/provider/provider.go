@@ -89,10 +89,12 @@ func (p *temporalProvider) Configure(ctx context.Context, req provider.Configure
 		resp.Diagnostics.AddError("Configure Temporal client", err.Error())
 		return
 	}
-	resp.ResourceData = temporalResourceData{
+	resourceData := temporalResourceData{
 		namespace:      options.Namespace,
 		temporalClient: temporalClient,
 	}
+	resp.ResourceData = resourceData
+	resp.DataSourceData = resourceData
 }
 
 func (p *temporalProvider) Resources(context.Context) []func() resource.Resource {
@@ -101,9 +103,13 @@ func (p *temporalProvider) Resources(context.Context) []func() resource.Resource
 		func() resource.Resource { return &workerDeploymentResource{} },
 		func() resource.Resource { return &workerDeploymentVersionResource{} },
 		func() resource.Resource { return &workerDeploymentCurrentResource{} },
+		func() resource.Resource { return &taskQueueConfigResource{} },
+		func() resource.Resource { return &searchAttributeResource{} },
 	}
 }
 
 func (p *temporalProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return nil
+	return []func() datasource.DataSource{
+		func() datasource.DataSource { return &workerDeploymentDataSource{} },
+	}
 }

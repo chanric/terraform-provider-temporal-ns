@@ -12,20 +12,30 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 )
 
-var _ resource.ResourceWithImportState = &workerDeploymentCurrentResource{}
+var (
+	_ resource.ResourceWithValidateConfig = &workerDeploymentCurrentResource{}
+	_ resource.ResourceWithImportState    = &workerDeploymentCurrentResource{}
+)
 
 type workerDeploymentCurrentResource struct {
-	workerDeploymentConnection
+	workflowServiceConnection
 }
 
 type workerDeploymentCurrentModel struct {
-	DeploymentName types.String `tfsdk:"deployment_name"`
-	BuildID        types.String `tfsdk:"build_id"`
-	AllowNoPollers types.Bool   `tfsdk:"allow_no_pollers"`
+	DeploymentName types.String         `tfsdk:"deployment_name"`
+	BuildID        types.String         `tfsdk:"build_id"`
+	AllowNoPollers types.Bool           `tfsdk:"allow_no_pollers"`
+	Ramping        *rampingVersionModel `tfsdk:"ramping"`
+}
+
+type rampingVersionModel struct {
+	BuildID    types.String  `tfsdk:"build_id"`
+	Percentage types.Float64 `tfsdk:"percentage"`
 }
 
 func (*workerDeploymentCurrentResource) Metadata(_ context.Context, request resource.MetadataRequest, response *resource.MetadataResponse) {
@@ -34,7 +44,7 @@ func (*workerDeploymentCurrentResource) Metadata(_ context.Context, request reso
 
 func (*workerDeploymentCurrentResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
-		Description: "Manages the Current Version of a Temporal Worker Deployment. Use one resource per Deployment. " +
+		Description: "Manages the Current Version of a Temporal Worker Deployment and, optionally, its Ramping Version. Use one resource per Deployment. " +
 			"Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.",
 		Attributes: map[string]schema.Attribute{
 			"deployment_name": schema.StringAttribute{
@@ -47,7 +57,47 @@ func (*workerDeploymentCurrentResource) Schema(_ context.Context, _ resource.Sch
 			"allow_no_pollers": schema.BoolAttribute{
 				Optional: true, Description: "Allow promotion before pollers are seen, for example when Serverless Workers scale from zero.",
 			},
+			"ramping": schema.SingleNestedAttribute{
+				Optional: true,
+				Description: "Sends a share of new Workflows to a second version. Omit it to leave ramps set outside Terraform alone. Removing it stops the ramp it managed. " +
+					"To promote the version, move its Build ID to the top-level build_id and remove this block.",
+				Attributes: map[string]schema.Attribute{
+					"build_id": schema.StringAttribute{
+						Required: true, Description: "Build ID to ramp. It must differ from the Current Version's Build ID.",
+					},
+					"percentage": schema.Float64Attribute{
+						Required: true, Description: "Percentage of new Workflows sent to the version, from 0 to 100.",
+					},
+				},
+			},
 		},
+	}
+}
+
+func (*workerDeploymentCurrentResource) ValidateConfig(ctx context.Context, request resource.ValidateConfigRequest, response *resource.ValidateConfigResponse) {
+	var ramping types.Object
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("ramping"), &ramping)...)
+	if response.Diagnostics.HasError() || ramping.IsNull() || ramping.IsUnknown() {
+		return
+	}
+	var currentBuildID, rampingBuildID types.String
+	var percentage types.Float64
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("build_id"), &currentBuildID)...)
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("ramping").AtName("build_id"), &rampingBuildID)...)
+	response.Diagnostics.Append(request.Config.GetAttribute(ctx, path.Root("ramping").AtName("percentage"), &percentage)...)
+	if response.Diagnostics.HasError() {
+		return
+	}
+	if !percentage.IsUnknown() && (percentage.ValueFloat64() < 0 || percentage.ValueFloat64() > 100) {
+		response.Diagnostics.AddAttributeError(path.Root("ramping").AtName("percentage"), "Invalid ramp percentage", "Set percentage from 0 to 100.")
+	}
+	if rampingBuildID.IsUnknown() {
+		return
+	}
+	if strings.TrimSpace(rampingBuildID.ValueString()) == "" {
+		response.Diagnostics.AddAttributeError(path.Root("ramping").AtName("build_id"), "Invalid Ramping Version", "Set a non-empty build_id.")
+	} else if !currentBuildID.IsUnknown() && rampingBuildID.Equal(currentBuildID) {
+		response.Diagnostics.AddAttributeError(path.Root("ramping").AtName("build_id"), "Invalid Ramping Version", "The Ramping Version must differ from the Current Version.")
 	}
 }
 
@@ -60,6 +110,12 @@ func (r *workerDeploymentCurrentResource) Create(ctx context.Context, request re
 	if err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
+	}
+	if plannedRouting.Ramping != nil {
+		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
+			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
+			return
+		}
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedRouting)...)
 }
@@ -86,18 +142,34 @@ func (r *workerDeploymentCurrentResource) Read(ctx context.Context, request reso
 		return
 	}
 	stateRouting.BuildID = types.StringValue(buildID)
+	if stateRouting.Ramping != nil {
+		stateRouting.Ramping = refreshRampingVersion(stateRouting.Ramping, deployment.GetWorkerDeploymentInfo().GetRoutingConfig())
+	}
 	response.Diagnostics.Append(response.State.Set(ctx, &stateRouting)...)
 }
 
 func (r *workerDeploymentCurrentResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
-	var plannedRouting workerDeploymentCurrentModel
+	var plannedRouting, stateRouting workerDeploymentCurrentModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedRouting)...)
+	response.Diagnostics.Append(request.State.Get(ctx, &stateRouting)...)
 	if response.Diagnostics.HasError() {
 		return
 	}
 	if err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
+	}
+	if plannedRouting.Ramping != nil {
+		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
+			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
+			return
+		}
+	} else if stateRouting.Ramping != nil {
+		err := r.clearRampingVersion(ctx, plannedRouting.DeploymentName.ValueString(), stateRouting.Ramping.BuildID.ValueString())
+		if err != nil {
+			response.Diagnostics.AddError("Clear Ramping Temporal Worker Deployment Version", err.Error())
+			return
+		}
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedRouting)...)
 }
@@ -117,6 +189,17 @@ func (r *workerDeploymentCurrentResource) Delete(ctx context.Context, request re
 	if err != nil {
 		response.Diagnostics.AddError("Read Current Temporal Worker Deployment Version before clearing routing", err.Error())
 		return
+	}
+	if stateRouting.Ramping != nil {
+		if err := r.clearRampingVersion(ctx, deploymentName, stateRouting.Ramping.BuildID.ValueString()); err != nil {
+			response.Diagnostics.AddError("Clear Ramping Temporal Worker Deployment Version", err.Error())
+			return
+		}
+		deployment, err = r.describeDeployment(ctx, deploymentName)
+		if err != nil {
+			response.Diagnostics.AddError("Read Current Temporal Worker Deployment Version before clearing routing", err.Error())
+			return
+		}
 	}
 	currentBuildID := deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId()
 	if currentBuildID == "" || currentBuildID != stateRouting.BuildID.ValueString() {
@@ -147,13 +230,23 @@ func (r *workerDeploymentCurrentResource) describeDeployment(ctx context.Context
 	})
 }
 
-// applyCurrentVersion promotes a version. Temporal refuses while the version has yet to poll a Task Queue that
-// the Current Version is serving, so it retries to give a newly registered version time to start its Workers.
+// applyCurrentVersion promotes a version and waits for its Workers when needed.
 func (r *workerDeploymentCurrentResource) applyCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
+	return retryMissingTaskQueues(ctx, func(ctx context.Context) error { return r.setCurrentVersion(ctx, routing) })
+}
+
+// applyRampingVersion ramps a version and waits for its Workers when needed.
+func (r *workerDeploymentCurrentResource) applyRampingVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
+	return retryMissingTaskQueues(ctx, func(ctx context.Context) error { return r.setRampingVersion(ctx, routing) })
+}
+
+// retryMissingTaskQueues retries a routing change for up to five minutes. Temporal refuses while the version has yet to
+// poll a Task Queue that the Current Version is serving, so this gives a newly registered version time to start its Workers.
+func retryMissingTaskQueues(ctx context.Context, changeRouting func(context.Context) error) error {
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	for {
-		err := r.setCurrentVersion(ctx, routing)
+		err := changeRouting(ctx)
 		if err == nil || !strings.Contains(err.Error(), "missing active task queues") {
 			return err
 		}
@@ -185,4 +278,54 @@ func (r *workerDeploymentCurrentResource) setCurrentVersion(ctx context.Context,
 		AllowNoPollers: routing.AllowNoPollers.ValueBool(),
 	})
 	return err
+}
+
+func (r *workerDeploymentCurrentResource) setRampingVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
+	deploymentName := routing.DeploymentName.ValueString()
+	buildID, percentage := routing.Ramping.BuildID.ValueString(), float32(routing.Ramping.Percentage.ValueFloat64())
+	deployment, err := r.describeDeployment(ctx, deploymentName)
+	if err != nil {
+		return err
+	}
+	currentRouting := deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
+	if currentRouting.GetRampingDeploymentVersion().GetBuildId() == buildID && currentRouting.GetRampingVersionPercentage() == percentage {
+		return nil
+	}
+	_, err = r.workflowService.SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+		Namespace:      r.namespace,
+		DeploymentName: deploymentName,
+		BuildId:        buildID,
+		Percentage:     percentage,
+		ConflictToken:  deployment.GetConflictToken(),
+		AllowNoPollers: routing.AllowNoPollers.ValueBool(),
+	})
+	return err
+}
+
+// clearRampingVersion stops the ramp if it still targets the given Build ID.
+func (r *workerDeploymentCurrentResource) clearRampingVersion(ctx context.Context, deploymentName, buildID string) error {
+	deployment, err := r.describeDeployment(ctx, deploymentName)
+	if err != nil {
+		return err
+	}
+	if deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetRampingDeploymentVersion().GetBuildId() != buildID {
+		return nil
+	}
+	_, err = r.workflowService.SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+		Namespace:      r.namespace,
+		DeploymentName: deploymentName,
+		ConflictToken:  deployment.GetConflictToken(),
+	})
+	return err
+}
+
+func refreshRampingVersion(previous *rampingVersionModel, routing *deploymentpb.RoutingConfig) *rampingVersionModel {
+	buildID := routing.GetRampingDeploymentVersion().GetBuildId()
+	if buildID == "" {
+		return nil
+	}
+	return &rampingVersionModel{
+		BuildID:    types.StringValue(buildID),
+		Percentage: refreshFloat32(previous.Percentage, routing.GetRampingVersionPercentage()),
+	}
 }

@@ -61,10 +61,28 @@ resource "temporalns_schedule" "interval" {
 - `minute` (Number) Minute for the simple weekly calendar, from 0 to 59.
 - `overlap_policy` (String) Behavior when the previous run is still active. One of Skip, BufferOne, BufferAll, CancelOther, TerminateOther, or AllowAll.
 - `paused` (Boolean) Manage the live pause state. Set true to pause or false to resume. Omit to preserve the live state during updates. Takes precedence over start_paused at creation.
+- `search_attributes_json` (String) JSON object of search attributes for finding the Schedule itself. Each name must be registered in the Namespace.
 - `start_at` (String) Earliest matching time, inclusive, as an RFC 3339 timestamp such as 2027-01-01T00:00:00Z.
 - `start_paused` (Boolean) Create the Schedule paused when paused is omitted. Defaults to false and only applies at creation.
 - `time_zone` (String) IANA time zone for calendar and cron rules, such as America/New_York. Defaults to UTC.
 - `workflow_args_json` (String) JSON array of positional Workflow arguments. Omit it or use an empty array to start the Workflow without arguments.
+- `workflow_execution_timeout` (String) Maximum time for a Workflow, including retries and continue-as-new, as a duration such as 24h. Defaults to no limit.
+- `workflow_memo_json` (String) JSON object of memo fields to attach to each Workflow the Schedule starts.
+- `workflow_retry_policy` (Attributes) Retry policy for Workflows the Schedule starts. Omit it to leave failed Workflows failed. Omitted fields use Temporal's defaults. (see [below for nested schema](#nestedatt--workflow_retry_policy))
+- `workflow_run_timeout` (String) Maximum time for a single Workflow run, as a duration such as 1h. Defaults to no limit.
+- `workflow_search_attributes_json` (String) JSON object of search attributes to set on each Workflow the Schedule starts. Each name must be registered in the Namespace.
+- `workflow_task_timeout` (String) Maximum time for a Worker to process one Workflow Task, as a duration such as 10s. Omit it to use Temporal's default.
+
+<a id="nestedatt--workflow_retry_policy"></a>
+### Nested Schema for `workflow_retry_policy`
+
+Optional:
+
+- `backoff_coefficient` (Number) Multiplier for the wait after each retry. At least 1. Defaults to 2.
+- `initial_interval` (String) Wait before the first retry, as a duration such as 10s. Defaults to 1s.
+- `maximum_attempts` (Number) Maximum number of attempts, including the first. Defaults to unlimited.
+- `maximum_interval` (String) Longest wait between retries, as a duration such as 10m. Defaults to 100 times initial_interval.
+- `non_retryable_error_types` (List of String) Application error types that aren't retried.
 
 ## Import
 

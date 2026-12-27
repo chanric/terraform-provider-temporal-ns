@@ -3,12 +3,12 @@
 page_title: "temporalns_worker_deployment_current Resource - temporalns"
 subcategory: ""
 description: |-
-  Manages the Current Version of a Temporal Worker Deployment. Use one resource per Deployment. Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.
+  Manages the Current Version of a Temporal Worker Deployment and, optionally, its Ramping Version. Use one resource per Deployment. Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.
 ---
 
 # temporalns_worker_deployment_current (Resource)
 
-Manages the Current Version of a Temporal Worker Deployment. Use one resource per Deployment. Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.
+Manages the Current Version of a Temporal Worker Deployment and, optionally, its Ramping Version. Use one resource per Deployment. Changing the Build ID waits up to five minutes for its Workers to poll the Task Queues the Current Version is serving.
 
 ## Example Usage
 
@@ -17,6 +17,17 @@ resource "temporalns_worker_deployment_current" "worker" {
   deployment_name  = "billing"
   build_id         = "build-1"
   allow_no_pollers = true
+}
+
+# Sends 10% of new Workflows to build-2.
+resource "temporalns_worker_deployment_current" "ramping" {
+  deployment_name = "invoicing"
+  build_id        = "build-1"
+
+  ramping = {
+    build_id   = "build-2"
+    percentage = 10
+  }
 }
 ```
 
@@ -31,6 +42,15 @@ resource "temporalns_worker_deployment_current" "worker" {
 ### Optional
 
 - `allow_no_pollers` (Boolean) Allow promotion before pollers are seen, for example when Serverless Workers scale from zero.
+- `ramping` (Attributes) Sends a share of new Workflows to a second version. Omit it to leave ramps set outside Terraform alone. Removing it stops the ramp it managed. To promote the version, move its Build ID to the top-level build_id and remove this block. (see [below for nested schema](#nestedatt--ramping))
+
+<a id="nestedatt--ramping"></a>
+### Nested Schema for `ramping`
+
+Required:
+
+- `build_id` (String) Build ID to ramp. It must differ from the Current Version's Build ID.
+- `percentage` (Number) Percentage of new Workflows sent to the version, from 0 to 100.
 
 ## Import
 

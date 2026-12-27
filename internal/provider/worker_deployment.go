@@ -22,12 +22,12 @@ var (
 	_ resource.ResourceWithImportState = &workerDeploymentResource{}
 )
 
-type workerDeploymentConnection struct {
+type workflowServiceConnection struct {
 	namespace       string
 	workflowService workflowservice.WorkflowServiceClient
 }
 
-func (connection *workerDeploymentConnection) Configure(_ context.Context, request resource.ConfigureRequest, response *resource.ConfigureResponse) {
+func (connection *workflowServiceConnection) Configure(_ context.Context, request resource.ConfigureRequest, response *resource.ConfigureResponse) {
 	if request.ProviderData == nil {
 		return
 	}
@@ -41,7 +41,7 @@ func (connection *workerDeploymentConnection) Configure(_ context.Context, reque
 }
 
 type workerDeploymentResource struct {
-	workerDeploymentConnection
+	workflowServiceConnection
 }
 
 type workerDeploymentModel struct {

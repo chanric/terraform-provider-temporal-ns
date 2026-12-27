@@ -31,27 +31,34 @@ type scheduleResource struct {
 }
 
 type scheduleModel struct {
-	ScheduleID       types.String         `tfsdk:"schedule_id"`
-	WorkflowID       types.String         `tfsdk:"workflow_id"`
-	WorkflowType     types.String         `tfsdk:"workflow_type"`
-	WorkflowArgsJSON jsontypes.Normalized `tfsdk:"workflow_args_json"`
-	TaskQueue        types.String         `tfsdk:"task_queue"`
-	Hour             types.Int64          `tfsdk:"hour"`
-	Minute           types.Int64          `tfsdk:"minute"`
-	DaysOfWeek       types.Set            `tfsdk:"days_of_week"`
-	CalendarsJSON    jsontypes.Normalized `tfsdk:"calendars_json"`
-	ExclusionsJSON   jsontypes.Normalized `tfsdk:"exclusions_json"`
-	StartAt          types.String         `tfsdk:"start_at"`
-	EndAt            types.String         `tfsdk:"end_at"`
-	Intervals        types.List           `tfsdk:"intervals"`
-	Cron             types.List           `tfsdk:"cron"`
-	TimeZone         types.String         `tfsdk:"time_zone"`
-	OverlapPolicy    types.String         `tfsdk:"overlap_policy"`
-	CatchupWindow    types.String         `tfsdk:"catchup_window"`
-	Jitter           types.String         `tfsdk:"jitter"`
-	ActionLimit      types.Int64          `tfsdk:"action_limit"`
-	StartPaused      types.Bool           `tfsdk:"start_paused"`
-	Paused           types.Bool           `tfsdk:"paused"`
+	ScheduleID                   types.String              `tfsdk:"schedule_id"`
+	WorkflowID                   types.String              `tfsdk:"workflow_id"`
+	WorkflowType                 types.String              `tfsdk:"workflow_type"`
+	WorkflowArgsJSON             jsontypes.Normalized      `tfsdk:"workflow_args_json"`
+	TaskQueue                    types.String              `tfsdk:"task_queue"`
+	Hour                         types.Int64               `tfsdk:"hour"`
+	Minute                       types.Int64               `tfsdk:"minute"`
+	DaysOfWeek                   types.Set                 `tfsdk:"days_of_week"`
+	CalendarsJSON                jsontypes.Normalized      `tfsdk:"calendars_json"`
+	ExclusionsJSON               jsontypes.Normalized      `tfsdk:"exclusions_json"`
+	StartAt                      types.String              `tfsdk:"start_at"`
+	EndAt                        types.String              `tfsdk:"end_at"`
+	Intervals                    types.List                `tfsdk:"intervals"`
+	Cron                         types.List                `tfsdk:"cron"`
+	TimeZone                     types.String              `tfsdk:"time_zone"`
+	OverlapPolicy                types.String              `tfsdk:"overlap_policy"`
+	CatchupWindow                types.String              `tfsdk:"catchup_window"`
+	Jitter                       types.String              `tfsdk:"jitter"`
+	ActionLimit                  types.Int64               `tfsdk:"action_limit"`
+	StartPaused                  types.Bool                `tfsdk:"start_paused"`
+	Paused                       types.Bool                `tfsdk:"paused"`
+	SearchAttributesJSON         jsontypes.Normalized      `tfsdk:"search_attributes_json"`
+	WorkflowExecutionTimeout     types.String              `tfsdk:"workflow_execution_timeout"`
+	WorkflowRunTimeout           types.String              `tfsdk:"workflow_run_timeout"`
+	WorkflowTaskTimeout          types.String              `tfsdk:"workflow_task_timeout"`
+	WorkflowRetryPolicy          *workflowRetryPolicyModel `tfsdk:"workflow_retry_policy"`
+	WorkflowMemoJSON             jsontypes.Normalized      `tfsdk:"workflow_memo_json"`
+	WorkflowSearchAttributesJSON jsontypes.Normalized      `tfsdk:"workflow_search_attributes_json"`
 }
 
 func (*scheduleResource) Metadata(_ context.Context, request resource.MetadataRequest, response *resource.MetadataResponse) {
@@ -130,6 +137,28 @@ func (*scheduleResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 				Description: "Manage the live pause state. Set true to pause or false to resume. Omit to preserve the live state during updates. Takes precedence over start_paused at creation.",
 			},
+			"search_attributes_json": schema.StringAttribute{
+				Optional: true, CustomType: jsontypes.NormalizedType{},
+				Description: "JSON object of search attributes for finding the Schedule itself. Each name must be registered in the Namespace.",
+			},
+			"workflow_execution_timeout": schema.StringAttribute{
+				Optional: true, Description: "Maximum time for a Workflow, including retries and continue-as-new, as a duration such as 24h. Defaults to no limit.",
+			},
+			"workflow_run_timeout": schema.StringAttribute{
+				Optional: true, Description: "Maximum time for a single Workflow run, as a duration such as 1h. Defaults to no limit.",
+			},
+			"workflow_task_timeout": schema.StringAttribute{
+				Optional: true, Description: "Maximum time for a Worker to process one Workflow Task, as a duration such as 10s. Omit it to use Temporal's default.",
+			},
+			"workflow_retry_policy": workflowRetryPolicySchema(),
+			"workflow_memo_json": schema.StringAttribute{
+				Optional: true, CustomType: jsontypes.NormalizedType{},
+				Description: "JSON object of memo fields to attach to each Workflow the Schedule starts.",
+			},
+			"workflow_search_attributes_json": schema.StringAttribute{
+				Optional: true, CustomType: jsontypes.NormalizedType{},
+				Description: "JSON object of search attributes to set on each Workflow the Schedule starts. Each name must be registered in the Namespace.",
+			},
 			"overlap_policy": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
@@ -165,7 +194,12 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 	}
 	workflowAction, err := plannedScheduleModel.workflowAction()
 	if err != nil {
-		response.Diagnostics.AddError("Invalid Workflow arguments", err.Error())
+		response.Diagnostics.AddError("Invalid Workflow settings", err.Error())
+		return
+	}
+	searchAttributes, err := searchAttributesFromJSON(plannedScheduleModel.SearchAttributesJSON, "search_attributes_json")
+	if err != nil {
+		response.Diagnostics.AddError("Invalid Schedule search attributes", err.Error())
 		return
 	}
 	paused := plannedScheduleModel.StartPaused.ValueBool()
@@ -173,13 +207,14 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 		paused = plannedScheduleModel.Paused.ValueBool()
 	}
 	scheduleHandle, err := r.scheduleClient.Create(ctx, client.ScheduleOptions{
-		ID:               plannedScheduleModel.ScheduleID.ValueString(),
-		Spec:             scheduleSpec,
-		Action:           workflowAction,
-		Overlap:          schedulePolicies.Overlap,
-		CatchupWindow:    schedulePolicies.CatchupWindow,
-		Paused:           paused,
-		RemainingActions: int(plannedScheduleModel.ActionLimit.ValueInt64()),
+		ID:                    plannedScheduleModel.ScheduleID.ValueString(),
+		Spec:                  scheduleSpec,
+		Action:                workflowAction,
+		Overlap:               schedulePolicies.Overlap,
+		CatchupWindow:         schedulePolicies.CatchupWindow,
+		TypedSearchAttributes: searchAttributes,
+		Paused:                paused,
+		RemainingActions:      int(plannedScheduleModel.ActionLimit.ValueInt64()),
 	})
 	if err != nil {
 		response.Diagnostics.AddError("Create Temporal Schedule", err.Error())
@@ -234,6 +269,14 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 			return
 		}
 		stateScheduleModel.WorkflowArgsJSON = workflowArgsJSON
+	}
+	if err := stateScheduleModel.refreshWorkflowOptions(workflowAction); err != nil {
+		response.Diagnostics.AddError("Read Workflow options", err.Error())
+		return
+	}
+	if err := stateScheduleModel.refreshScheduleSearchAttributes(scheduleDescription.SearchAttributes); err != nil {
+		response.Diagnostics.AddError("Read Schedule search attributes", err.Error())
+		return
 	}
 	stateScheduleModel.WorkflowType = types.StringValue(workflowType)
 	stateScheduleModel.WorkflowID = types.StringValue(workflowAction.ID)
@@ -290,7 +333,12 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 	}
 	plannedWorkflowAction, err := plannedScheduleModel.workflowAction()
 	if err != nil {
-		response.Diagnostics.AddError("Invalid Workflow arguments", err.Error())
+		response.Diagnostics.AddError("Invalid Workflow settings", err.Error())
+		return
+	}
+	searchAttributes, err := searchAttributesFromJSON(plannedScheduleModel.SearchAttributesJSON, "search_attributes_json")
+	if err != nil {
+		response.Diagnostics.AddError("Invalid Schedule search attributes", err.Error())
 		return
 	}
 	scheduleHandle := r.scheduleClient.GetHandle(ctx, plannedScheduleModel.ScheduleID.ValueString())
@@ -306,6 +354,13 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			updatedWorkflowAction.Workflow = plannedWorkflowAction.Workflow
 			updatedWorkflowAction.TaskQueue = plannedWorkflowAction.TaskQueue
 			updatedWorkflowAction.Args = plannedWorkflowAction.Args
+			updatedWorkflowAction.WorkflowExecutionTimeout = plannedWorkflowAction.WorkflowExecutionTimeout
+			updatedWorkflowAction.WorkflowRunTimeout = plannedWorkflowAction.WorkflowRunTimeout
+			updatedWorkflowAction.WorkflowTaskTimeout = plannedWorkflowAction.WorkflowTaskTimeout
+			updatedWorkflowAction.RetryPolicy = plannedWorkflowAction.RetryPolicy
+			updatedWorkflowAction.Memo = plannedWorkflowAction.Memo
+			updatedWorkflowAction.TypedSearchAttributes = plannedWorkflowAction.TypedSearchAttributes
+			updatedWorkflowAction.UntypedSearchAttributes = nil
 			updatedScheduleSpec := *currentSchedule.Spec
 			updatedScheduleSpec.Calendars = scheduleSpec.Calendars
 			updatedScheduleSpec.Intervals = scheduleSpec.Intervals
@@ -331,7 +386,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 				currentSchedule.State.LimitedActions = !plannedScheduleModel.ActionLimit.IsNull()
 				currentSchedule.State.RemainingActions = int(plannedScheduleModel.ActionLimit.ValueInt64())
 			}
-			return &client.ScheduleUpdate{Schedule: &currentSchedule}, nil
+			return &client.ScheduleUpdate{Schedule: &currentSchedule, TypedSearchAttributes: &searchAttributes}, nil
 		},
 	})
 	if err != nil {

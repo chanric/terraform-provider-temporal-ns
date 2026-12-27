@@ -1,14 +1,14 @@
 ---
 page_title: "Temporal Namespace Provider"
 description: |-
-  Manage Schedules and Worker Deployments in a Temporal Namespace.
+  Manage Schedules, Worker Deployments, Task Queue settings, and search attributes in a Temporal Namespace.
 ---
 
 # Temporal Namespace Provider
 
-Use `chanric/temporal-ns` to manage Schedules and Worker Deployments inside
-an existing Namespace. The provider connects to the Temporal Workflow Service
-on Temporal Cloud or a self-hosted cluster.
+Use `chanric/temporal-ns` to manage Schedules, Worker Deployments, Task Queue
+settings, and search attributes inside an existing Namespace. The provider
+connects to the Namespace endpoint on Temporal Cloud or a self-hosted cluster.
 
 ## What the provider manages
 
@@ -20,7 +20,12 @@ To create Namespaces or manage users in Temporal Cloud, use the
 | `temporalns_schedule` | When to start a Workflow and which arguments to pass. |
 | `temporalns_worker_deployment` | A named group of Worker versions. |
 | `temporalns_worker_deployment_version` | A Build ID backed by an AWS Lambda function version or a Google Cloud Run Worker Pool. |
-| `temporalns_worker_deployment_current` | Which Build ID receives new Workflows by default. |
+| `temporalns_worker_deployment_current` | Which Build IDs receive new Workflows. |
+| `temporalns_task_queue_config` | Rate limits and fairness weights for a Task Queue. |
+| `temporalns_search_attribute` | A custom search attribute in self-hosted Temporal. |
+
+The `temporalns_worker_deployment` data source looks up an existing Worker
+Deployment, its routing, and its versions.
 
 ## Connect to a Namespace
 

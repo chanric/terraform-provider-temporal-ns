@@ -42,7 +42,7 @@ func TestApplyCurrentVersion(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			client := &promotionClient{errs: testCase.errs}
-			current := &workerDeploymentCurrentResource{workerDeploymentConnection{workflowService: client}}
+			current := &workerDeploymentCurrentResource{workflowServiceConnection{workflowService: client}}
 			err := current.applyCurrentVersion(context.Background(), workerDeploymentCurrentModel{
 				DeploymentName: types.StringValue("worker"), BuildID: types.StringValue("build-2"),
 			})

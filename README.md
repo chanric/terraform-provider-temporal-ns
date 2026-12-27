@@ -1,8 +1,8 @@
 # Temporal Namespace Terraform provider
 
-Manage Schedules and Worker Deployments inside a Temporal Namespace. The
-provider talks to the Namespace through the Temporal Workflow Service, so it
-works with Temporal Cloud and self-hosted Temporal. To manage Temporal Cloud
+Manage Schedules, Worker Deployments, Task Queue settings, and search
+attributes inside a Temporal Namespace. The provider connects to the Namespace
+endpoint, so it works with Temporal Cloud and self-hosted Temporal. To manage Temporal Cloud
 itself, such as Namespaces and users, use the
 [Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
 
@@ -11,7 +11,13 @@ itself, such as Namespaces and users, use the
 | [`temporalns_schedule`](docs/resources/schedule.md) | A Schedule that starts a Workflow. |
 | [`temporalns_worker_deployment`](docs/resources/worker_deployment.md) | A Worker Deployment. |
 | [`temporalns_worker_deployment_version`](docs/resources/worker_deployment_version.md) | A Build ID that runs on AWS Lambda or Google Cloud Run. |
-| [`temporalns_worker_deployment_current`](docs/resources/worker_deployment_current.md) | Which Build ID receives new Workflows. |
+| [`temporalns_worker_deployment_current`](docs/resources/worker_deployment_current.md) | Which Build IDs receive new Workflows. |
+| [`temporalns_task_queue_config`](docs/resources/task_queue_config.md) | Rate limits and fairness weights for a Task Queue. |
+| [`temporalns_search_attribute`](docs/resources/search_attribute.md) | A custom search attribute in self-hosted Temporal. |
+
+The [`temporalns_worker_deployment`](docs/data-sources/worker_deployment.md)
+data source looks up an existing Worker Deployment, its routing, and its
+versions.
 
 ## Use the provider
 
@@ -142,6 +148,26 @@ also reads Temporal's null payloads. Terraform stores the configured values in
 state, so use identifiers or references for data the Workflow should retrieve
 at runtime.
 
+## Workflow options
+
+These optional fields apply to each Workflow the Schedule starts:
+
+```hcl
+workflow_execution_timeout = "24h"
+workflow_run_timeout       = "1h"
+workflow_retry_policy = {
+  initial_interval = "10s"
+  maximum_attempts = 3
+}
+workflow_memo_json              = jsonencode({ owner = "Ada" })
+workflow_search_attributes_json = jsonencode({ Team = "billing" })
+```
+
+`search_attributes_json` labels the Schedule itself, so you can find it when
+listing Schedules. Each search attribute must already be registered in the
+Namespace. Use lists of strings for `KeywordList` and RFC 3339 text for
+`Datetime`.
+
 ## Import an existing Schedule
 
 Import uses the Schedule ID in the provider's configured Namespace. It supports
@@ -205,6 +231,9 @@ terraform import temporalns_worker_deployment.worker billing
 terraform import temporalns_worker_deployment_version.worker billing/build-1
 ```
 
+Set `metadata = { commit = "abc123" }` to attach text values to a version.
+Terraform manages only the keys you list.
+
 ## Google Cloud Run Worker Deployment Version
 
 Use `cloud_run` on the same Worker Deployment Version resource to register an
@@ -257,6 +286,54 @@ route by the Deployment name. Removing the routing resource clears the Current
 Version. Temporal still requires pinned Workflows to drain and pollers to stop
 before it deletes their version.
 
+### Ramp a new version
+
+Add `ramping` to send a share of new Workflows to a second version:
+
+```hcl
+resource "temporalns_worker_deployment_current" "worker" {
+  deployment_name = "billing"
+  build_id        = "build-1"
+
+  ramping = {
+    build_id   = "build-2"
+    percentage = 10
+  }
+}
+```
+
+To promote the version, set the top-level `build_id` to `build-2` and remove
+`ramping`. To stop the ramp, remove `ramping` on its own. If you never set
+`ramping`, Terraform leaves ramps set elsewhere alone.
+
+## Task Queue configuration
+
+Use one `temporalns_task_queue_config` resource per Task Queue and task type:
+
+```hcl
+resource "temporalns_task_queue_config" "billing" {
+  task_queue                = "billing"
+  task_queue_type           = "Activity"
+  queue_rate_limit          = 100
+  fairness_key_rate_limit   = 10
+  fairness_weight_overrides = { enterprise = 5 }
+}
+```
+
+`queue_rate_limit` overrides the limit set by Workers. The resource manages
+every setting on that Task Queue and type, so applying it removes any setting
+you omit. Workflow Task Queues accept only `fairness_weight_overrides`. Import
+with the type first, such as `Activity/billing`.
+
+## Search attributes
+
+`temporalns_search_attribute` registers a custom search attribute in
+self-hosted Temporal. For Temporal Cloud, use
+[`temporalcloud_namespace_search_attribute`](https://registry.terraform.io/providers/temporalio/temporalcloud/latest/docs/resources/namespace_search_attribute).
+Changing the type replaces the search attribute. With Elasticsearch, search
+attributes can be shared by the whole cluster, so removing one can affect other
+Namespaces.
+
 ## Run a local build
 
 Start a dev server with `temporal server start-dev`. From the repo root,
@@ -297,7 +374,9 @@ The suite builds the provider, launches a local Temporal dev server on a
 temporary port, and runs Terraform with temporary local state. It checks
 create, drift after an external edit or delete, destroy, and import of a
 Schedule created directly through the Temporal SDK. Import must leave the
-following plan empty.
+following plan empty. It also covers Task Queue settings, search attributes,
+and ramping. Tests for Worker Deployment Versions use a fake Workflow Service
+because Temporal checks access to the real Lambda or Cloud Run Worker.
 
 Set `TF_ACC_TERRAFORM_PATH` or `TEMPORAL_CLI_PATH` if the respective binary
 is outside your PATH or you want to pin a specific version.

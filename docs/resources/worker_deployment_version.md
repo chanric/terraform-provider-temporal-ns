@@ -51,6 +51,7 @@ resource "temporalns_worker_deployment_version" "cloud_run" {
 ### Optional
 
 - `cloud_run` (Attributes) The default Temporal scaling group for a Google Cloud Run Worker Pool. Set either cloud_run or scaling_group. (see [below for nested schema](#nestedatt--cloud_run))
+- `metadata` (Map of String) Text values to attach to the version, such as a commit or a release URL. Entries with other keys are left alone.
 - `scaling_group` (Attributes) The default Temporal scaling group for AWS Lambda. Set either scaling_group or cloud_run. (see [below for nested schema](#nestedatt--scaling_group))
 
 <a id="nestedatt--cloud_run"></a>

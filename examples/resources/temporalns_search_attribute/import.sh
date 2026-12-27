@@ -1,0 +1,1 @@
+terraform import temporalns_search_attribute.team Team

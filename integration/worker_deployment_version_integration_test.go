@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"maps"
 	"net"
 	"regexp"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	commonpb "go.temporal.io/api/common/v1"
 	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
@@ -55,6 +57,10 @@ variable "cooloff_ms" {
   type    = number
   default = null
 }
+variable "metadata" {
+  type    = map(string)
+  default = null
+}
 resource "temporalns_worker_deployment" "test" {}
 resource "terraform_data" "worker_environment" {
   input = temporalns_worker_deployment.test.name
@@ -62,6 +68,7 @@ resource "terraform_data" "worker_environment" {
 resource "temporalns_worker_deployment_version" "test" {
   deployment_name = terraform_data.worker_environment.output
   build_id        = "build-1"
+  metadata        = var.metadata
   scaling_group = {
     lambda_function_arn = "arn:aws:lambda:us-west-2:123456789012:function:test-worker:2"
     invocation_role_arn = "arn:aws:iam::123456789012:role/test-invocation"
@@ -145,11 +152,34 @@ resource "temporalns_worker_deployment_current" "test" {
 		t.Fatal("removing the scaler setting should reset the default while preserving the Lambda target")
 	}
 	runTerraform(0, "plan", "-detailed-exitcode")
-	runTerraform(0, "apply", "-auto-approve", "-replace=temporalns_worker_deployment.test")
+
+	commitMetadata := `-var=metadata={"commit"="abc123","release"="v1"}`
+	runTerraform(0, "apply", "-auto-approve", commitMetadata)
+	runTerraform(0, "plan", "-detailed-exitcode", commitMetadata)
+	checkVersionMetadata(t, workflowService, map[string]string{"commit": "abc123", "release": "v1"})
+	external, err := converter.GetDefaultDataConverter().ToPayload("external")
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowService.mu.Lock()
+	workflowService.metadata["commit"] = external
+	workflowService.metadata["other-tool"] = external
+	workflowService.mu.Unlock()
+	metadataPlan := runTerraform(2, "plan", "-detailed-exitcode", commitMetadata)
+	if !strings.Contains(metadataPlan, `"external" -> "abc123"`) || strings.Contains(metadataPlan, "other-tool") {
+		t.Fatalf("expected drift only for the managed metadata entry:\n%s", metadataPlan)
+	}
+	runTerraform(0, "apply", "-auto-approve", `-var=metadata={"commit"="abc123"}`)
+	checkVersionMetadata(t, workflowService, map[string]string{"commit": "abc123", "other-tool": "external"})
+	runTerraform(0, "apply", "-auto-approve")
+	checkVersionMetadata(t, workflowService, map[string]string{"other-tool": "external"})
+
+	runTerraform(0, "apply", "-auto-approve", "-replace=temporalns_worker_deployment.test", commitMetadata)
+	checkVersionMetadata(t, workflowService, map[string]string{"commit": "abc123", "release": "v1"})
 	if replacementName := workflowService.name(); replacementName == "" || replacementName == deploymentName {
 		t.Fatalf("expected a new generated name for the replacement, got %q", replacementName)
 	}
-	runTerraform(0, "plan", "-detailed-exitcode")
+	runTerraform(0, "plan", "-detailed-exitcode", commitMetadata)
 
 	runTerraform(0, "destroy", "-auto-approve")
 	if workflowService.snapshot() != nil {
@@ -174,6 +204,7 @@ type deploymentVersionTestService struct {
 	drainFirstVersionDelete bool
 	pendingVersionCreateID  string
 	config                  *computepb.ComputeConfig
+	metadata                map[string]*commonpb.Payload
 }
 
 func (*deploymentVersionTestService) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
@@ -300,7 +331,9 @@ func (s *deploymentVersionTestService) DescribeWorkerDeploymentVersion(_ context
 		return nil, serviceerror.NewNotFound("Worker Deployment Version not found")
 	}
 	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
-		WorkerDeploymentVersionInfo: &deploymentpb.WorkerDeploymentVersionInfo{ComputeConfig: config},
+		WorkerDeploymentVersionInfo: &deploymentpb.WorkerDeploymentVersionInfo{
+			ComputeConfig: config, Metadata: &deploymentpb.VersionMetadata{Entries: maps.Clone(s.metadata)},
+		},
 	}, nil
 }
 
@@ -349,5 +382,22 @@ func (s *deploymentVersionTestService) DeleteWorkerDeploymentVersion(_ context.C
 		return nil, serviceerror.NewFailedPrecondition("version cannot be deleted since it is draining")
 	}
 	s.config = nil
+	s.metadata = nil
 	return &workflowservice.DeleteWorkerDeploymentVersionResponse{}, nil
+}
+
+func (s *deploymentVersionTestService) UpdateWorkerDeploymentVersionMetadata(_ context.Context, request *workflowservice.UpdateWorkerDeploymentVersionMetadataRequest) (*workflowservice.UpdateWorkerDeploymentVersionMetadataResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.config == nil || !validTestVersion(request.GetNamespace(), s.deploymentName, request.GetDeploymentVersion()) {
+		return nil, serviceerror.NewNotFound("Worker Deployment Version not found")
+	}
+	if s.metadata == nil {
+		s.metadata = make(map[string]*commonpb.Payload)
+	}
+	maps.Copy(s.metadata, request.GetUpsertEntries())
+	for _, key := range request.GetRemoveEntries() {
+		delete(s.metadata, key)
+	}
+	return &workflowservice.UpdateWorkerDeploymentVersionMetadataResponse{}, nil
 }
