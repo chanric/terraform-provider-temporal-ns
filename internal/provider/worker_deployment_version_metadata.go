@@ -58,8 +58,9 @@ func refreshVersionMetadata(previous map[string]types.String, actual *deployment
 		}
 		var text string
 		if err := converter.GetDefaultDataConverter().FromPayload(payload, &text); err != nil {
-			// Show the raw data as drift so the next apply restores the configured text.
-			text = string(payload.GetData())
+			// Show a value that isn't text as drift so the next apply restores the configured text.
+			metadata[key] = types.StringNull()
+			continue
 		}
 		metadata[key] = types.StringValue(text)
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"os"
+	"sync"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -12,6 +13,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"go.temporal.io/sdk/client"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type temporalProvider struct {
@@ -21,6 +25,8 @@ type temporalProvider struct {
 type temporalResourceData struct {
 	namespace      string
 	temporalClient client.Client
+	// searchAttributeRegistration serializes requests that would otherwise compete for the same storage field.
+	searchAttributeRegistration *sync.Mutex
 }
 
 type providerConfig struct {
@@ -58,7 +64,19 @@ func (p *temporalProvider) Schema(_ context.Context, _ provider.SchemaRequest, r
 func (p *temporalProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var config providerConfig
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	if resp.Diagnostics.HasError() || config.Endpoint.IsUnknown() || config.Namespace.IsUnknown() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if config.Endpoint.IsUnknown() || config.Namespace.IsUnknown() {
+		// Planning new resources makes no requests. Anything that does gets this error.
+		unavailableClient, err := client.NewLazyClient(client.Options{ConnectionOptions: client.ConnectionOptions{
+			DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(rejectUnknownConnection)},
+		}})
+		if err != nil {
+			resp.Diagnostics.AddError("Configure Temporal client", err.Error())
+			return
+		}
+		setTemporalClient(resp, config.Namespace.ValueString(), unavailableClient)
 		return
 	}
 	if config.APIKey.IsUnknown() {
@@ -89,12 +107,21 @@ func (p *temporalProvider) Configure(ctx context.Context, req provider.Configure
 		resp.Diagnostics.AddError("Configure Temporal client", err.Error())
 		return
 	}
+	setTemporalClient(resp, options.Namespace, temporalClient)
+}
+
+func setTemporalClient(resp *provider.ConfigureResponse, namespace string, temporalClient client.Client) {
 	resourceData := temporalResourceData{
-		namespace:      options.Namespace,
-		temporalClient: temporalClient,
+		namespace:                   namespace,
+		temporalClient:              temporalClient,
+		searchAttributeRegistration: &sync.Mutex{},
 	}
 	resp.ResourceData = resourceData
 	resp.DataSourceData = resourceData
+}
+
+func rejectUnknownConnection(context.Context, string, any, any, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption) error {
+	return status.Error(codes.FailedPrecondition, "the provider's endpoint and namespace must be known before Terraform can read from Temporal; apply the resources they depend on first")
 }
 
 func (p *temporalProvider) Resources(context.Context) []func() resource.Resource {

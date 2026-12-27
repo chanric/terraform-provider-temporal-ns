@@ -243,10 +243,6 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 	if response.Diagnostics.HasError() {
 		return
 	}
-	if err := r.updateMetadata(ctx, plannedVersion, stateVersion.Metadata); err != nil {
-		response.Diagnostics.AddError("Update Temporal Worker Deployment Version metadata", err.Error())
-		return
-	}
 	scalingGroup, err := plannedVersion.toComputeScalingGroup()
 	if err != nil {
 		response.Diagnostics.AddError("Invalid Temporal scaling group", err.Error())
@@ -262,6 +258,12 @@ func (r *workerDeploymentVersionResource) Update(ctx context.Context, request re
 		response.Diagnostics.AddError("Read Temporal scaling group before update", err.Error())
 		return
 	}
+	if err := r.updateMetadata(ctx, plannedVersion, stateVersion.Metadata); err != nil {
+		response.Diagnostics.AddError("Update Temporal Worker Deployment Version metadata", err.Error())
+		return
+	}
+	// Record the metadata now in case the scaling group update fails.
+	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("metadata"), plannedVersion.Metadata)...)
 	if len(paths) == 0 {
 		response.Diagnostics.Append(response.State.Set(ctx, &plannedVersion)...)
 		return

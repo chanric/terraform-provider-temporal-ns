@@ -169,8 +169,28 @@ resource "temporalns_worker_deployment_current" "test" {
 	if !strings.Contains(metadataPlan, `"external" -> "abc123"`) || strings.Contains(metadataPlan, "other-tool") {
 		t.Fatalf("expected drift only for the managed metadata entry:\n%s", metadataPlan)
 	}
+	number, err := converter.GetDefaultDataConverter().ToPayload(123)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowService.mu.Lock()
+	workflowService.metadata["commit"] = number
+	workflowService.mu.Unlock()
+	runTerraform(2, "plan", "-detailed-exitcode", `-var=metadata={"commit"="123","release"="v1"}`)
 	runTerraform(0, "apply", "-auto-approve", `-var=metadata={"commit"="abc123"}`)
 	checkVersionMetadata(t, workflowService, map[string]string{"commit": "abc123", "other-tool": "external"})
+	runTerraform(0, "apply", "-auto-approve")
+	checkVersionMetadata(t, workflowService, map[string]string{"other-tool": "external"})
+
+	// Terraform tracks metadata it wrote before a failed scaling update, so reverting removes it.
+	workflowService.mu.Lock()
+	workflowService.versionUpdateDenial = "scaling update rejected"
+	workflowService.mu.Unlock()
+	runTerraform(1, "apply", "-auto-approve", "-var=cooloff_ms=175", `-var=metadata={"release"="v2"}`)
+	checkVersionMetadata(t, workflowService, map[string]string{"release": "v2", "other-tool": "external"})
+	workflowService.mu.Lock()
+	workflowService.pendingVersionUpdateID = ""
+	workflowService.mu.Unlock()
 	runTerraform(0, "apply", "-auto-approve")
 	checkVersionMetadata(t, workflowService, map[string]string{"other-tool": "external"})
 

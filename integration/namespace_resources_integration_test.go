@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -16,6 +17,8 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 )
 
 const providerConfig = `
@@ -78,6 +81,23 @@ resource "temporalns_task_queue_config" "test" {
 		if !strings.Contains(output, "doesn't allow rate limits on Workflow Task Queues") {
 			t.Fatalf("expected a validation error:\n%s", output)
 		}
+
+		setExternalLimit := func(limit *taskqueuepb.RateLimit) {
+			t.Helper()
+			_, err := temporalClient.WorkflowService().UpdateTaskQueueConfig(t.Context(), &workflowservice.UpdateTaskQueueConfigRequest{
+				Namespace: "default", TaskQueue: "team/billing", TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+				UpdateQueueRateLimit: &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{RateLimit: limit},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		setExternalLimit(&taskqueuepb.RateLimit{RequestsPerSecond: 0})
+		output = runTerraform(1, append([]string{"apply", "-auto-approve"}, full...)...)
+		if !strings.Contains(output, "already configured") || describe().GetQueueRateLimit().GetRateLimit() == nil {
+			t.Fatalf("expected create to keep the existing rate limit:\n%s", output)
+		}
+		setExternalLimit(nil)
 
 		runTerraform(0, append([]string{"apply", "-auto-approve"}, full...)...)
 		runTerraform(0, append([]string{"plan", "-detailed-exitcode"}, full...)...)
@@ -184,13 +204,30 @@ resource "temporalns_schedule" "test" {
   schedule_id   = "integration-options"
   workflow_id   = "integration-options"
   workflow_type = "Greeting"
-  task_queue    = "integration-options"
+  task_queue    = var.task_queue
   intervals     = ["24h"]
 `
+		workflowWorker := worker.New(temporalClient, "integration-options", worker.Options{})
+		workflowWorker.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+			attributes := workflow.GetTypedSearchAttributes(ctx)
+			datetime, _ := attributes.GetTime(temporal.NewSearchAttributeKeyTime("OptDatetime"))
+			double, _ := attributes.GetFloat64(temporal.NewSearchAttributeKeyFloat64("OptDouble"))
+			text, _ := attributes.GetString(temporal.NewSearchAttributeKeyString("OptText"))
+			integer, _ := attributes.GetInt64(temporal.NewSearchAttributeKeyInt64("OptInt"))
+			return fmt.Sprintf("%s %g %s %d", datetime.UTC().Format(time.RFC3339), double, text, integer), nil
+		}, workflow.RegisterOptions{Name: "Greeting"})
+		if err := workflowWorker.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(workflowWorker.Stop)
 		runTerraform := configure(t, `
 variable "configured" {
   type    = bool
   default = true
+}
+variable "task_queue" {
+  type    = string
+  default = "integration-options"
 }
 variable "retry_policy" {
   type    = any
@@ -198,7 +235,7 @@ variable "retry_policy" {
 }
 locals {
   attributes = jsonencode({
-    OptBool = true, OptDatetime = "2027-01-02T03:04:05Z", OptDouble = 1.5, OptInt = 7
+    OptBool = true, OptDatetime = "2027-01-02T03:04:05Z", OptDouble = 2, OptInt = 7
     OptKeyword = "billing", OptList = ["a", "b"], OptText = "hello world"
   })
 }
@@ -243,11 +280,16 @@ locals {
 		if err := scheduleHandle.Trigger(t.Context(), client.ScheduleTriggerOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		query := `OptKeyword = "billing" AND OptInt = 7 AND OptDouble = 1.5 AND OptBool = true AND OptDatetime >= "2027-01-02T03:04:05Z" AND OptDatetime < "2027-01-02T03:04:06Z" AND OptList = "b" AND OptText = "hello"`
+		query := `OptKeyword = "billing" AND OptInt = 7 AND OptDouble = 2 AND OptBool = true AND OptDatetime >= "2027-01-02T03:04:05Z" AND OptDatetime < "2027-01-02T03:04:06Z" AND OptList = "b" AND OptText = "hello"`
 		deadline := time.Now().Add(20 * time.Second)
 		for {
 			workflows, err := temporalClient.ListWorkflow(t.Context(), &workflowservice.ListWorkflowExecutionsRequest{Query: query})
 			if err == nil && len(workflows.GetExecutions()) == 1 {
+				var values string
+				run := temporalClient.GetWorkflow(t.Context(), workflows.GetExecutions()[0].GetExecution().GetWorkflowId(), "")
+				if err := run.Get(t.Context(), &values); err != nil || values != "2027-01-02T03:04:05Z 2 hello world 7" {
+					t.Fatalf("unexpected typed search attributes in the Workflow: %q, %v", values, err)
+				}
 				break
 			}
 			if time.Now().After(deadline) {
@@ -293,6 +335,39 @@ locals {
 		if len(description.SearchAttributes.GetIndexedFields()) != 0 ||
 			len(action.Memo) != 0 || action.TypedSearchAttributes.Size() != 0 || action.RetryPolicy != nil || action.WorkflowRunTimeout != 0 {
 			t.Fatalf("expected removed settings to be cleared, got %+v and %+v", description, action)
+		}
+
+		// Options set outside Terraform stay when the configuration omits them, even a memo Terraform can't read.
+		if err := scheduleHandle.Update(t.Context(), client.ScheduleUpdateOptions{
+			DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+				schedule := input.Description.Schedule
+				workflowAction, ok := schedule.Action.(*client.ScheduleWorkflowAction)
+				if !ok {
+					return nil, fmt.Errorf("unexpected Schedule action %T", schedule.Action)
+				}
+				workflowAction.WorkflowRunTimeout = 3 * time.Hour
+				workflowAction.RetryPolicy = &temporal.RetryPolicy{MaximumAttempts: 4}
+				workflowAction.Memo = map[string]any{"binary": &commonpb.Payload{
+					Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte{1, 2},
+				}}
+				searchAttributes := temporal.NewSearchAttributes(temporal.NewSearchAttributeKeyKeyword("OptKeyword").ValueSet("external"))
+				workflowAction.TypedSearchAttributes = searchAttributes
+				return &client.ScheduleUpdate{Schedule: &schedule, TypedSearchAttributes: &searchAttributes}, nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runTerraform(0, "plan", "-detailed-exitcode", "-var=configured=false")
+		runTerraform(0, "apply", "-auto-approve", "-var=configured=false", "-var=task_queue=other")
+		description, action = describe()
+		if action.TaskQueue != "other" || action.WorkflowRunTimeout != 3*time.Hour || action.RetryPolicy.MaximumAttempts != 4 ||
+			len(action.Memo) != 1 || action.TypedSearchAttributes.Size() != 1 || len(description.SearchAttributes.GetIndexedFields()) != 1 {
+			t.Fatalf("expected external settings to be preserved, got %+v and %+v", description, action)
+		}
+		runTerraform(0, "state", "rm", "temporalns_schedule.test")
+		imported := runTerraform(0, "import", "-var=configured=false", "temporalns_schedule.test", "integration-options")
+		if !strings.Contains(imported, "Workflow memo isn't JSON") {
+			t.Fatalf("expected a warning about the unreadable memo:\n%s", imported)
 		}
 		runTerraform(0, "destroy", "-auto-approve")
 	})
@@ -355,6 +430,35 @@ output "routing" {
 			}
 		}
 		const current1, current2 = "-var=current=build-1", "-var=current=build-2"
+		routing := func() *deploymentpb.RoutingConfig {
+			t.Helper()
+			deployment, err := service.DescribeWorkerDeployment(t.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
+				Namespace: "default", DeploymentName: deploymentName,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
+		}
+		setCurrent := func(buildID string) {
+			t.Helper()
+			if _, err := service.SetWorkerDeploymentCurrentVersion(t.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+				Namespace: "default", DeploymentName: deploymentName, BuildId: buildID, AllowNoPollers: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// A failed ramp during create restores the earlier route, because Terraform doesn't track the new one.
+		setCurrent("build-3")
+		setRamp("build-1", 15)
+		tooLong := strings.Repeat("x", 2000)
+		runTerraform(1, "apply", "-auto-approve", current1, `-var=ramping={"build_id"="`+tooLong+`","percentage"=5}`)
+		if restored := routing(); restored.GetCurrentDeploymentVersion().GetBuildId() != "build-3" ||
+			restored.GetRampingDeploymentVersion().GetBuildId() != "build-1" || restored.GetRampingVersionPercentage() != 15 {
+			t.Fatalf("expected the earlier route to be restored, got %v", restored)
+		}
+		setRamp("", 0)
 
 		runTerraform(1, "plan", current1, `-var=ramping={"build_id"="build-1","percentage"=5}`)
 		runTerraform(1, "plan", current1, `-var=ramping={"build_id"="build-2","percentage"=101}`)
@@ -380,18 +484,34 @@ output "routing" {
 		apply("build-2,build-3,20,3", current2)
 
 		apply("build-2,build-3,30,3", current2, `-var=ramping={"build_id"="build-3","percentage"=30}`)
+
+		// A managed ramp stays tracked after the Current Version is cleared, so destroy still stops it.
+		setCurrent("")
+		runTerraform(2, "plan", "-detailed-exitcode", current2, `-var=ramping={"build_id"="build-3","percentage"=30}`)
 		runTerraform(0, "destroy", "-auto-approve", current2)
-		deployment, err := service.DescribeWorkerDeployment(t.Context(), &workflowservice.DescribeWorkerDeploymentRequest{
-			Namespace: "default", DeploymentName: deploymentName,
-		})
-		if err != nil {
-			t.Fatal(err)
+		if cleared := routing(); cleared.GetCurrentDeploymentVersion() != nil || cleared.GetRampingDeploymentVersion() != nil {
+			t.Fatalf("expected destroy to clear routing, got %v", cleared)
 		}
-		routing := deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
-		if routing.GetCurrentDeploymentVersion() != nil || routing.GetRampingDeploymentVersion() != nil {
-			t.Fatalf("expected destroy to clear routing, got %v", routing)
-		}
+
+		// A ramp to unversioned Workers has a percentage but no Build ID.
+		setCurrent("build-1")
+		setRamp("", 25)
+		apply("build-1,none,25,3", current1)
+		runTerraform(0, "destroy", "-auto-approve", current1)
 	})
+}
+
+func TestUnknownProviderEndpoint(t *testing.T) {
+	terraformBinary := findBinary(t, "TF_ACC_TERRAFORM_PATH", "terraform")
+	runTerraform := configureTerraform(t, terraformBinary, buildTerraformProvider(t), strings.Replace(providerConfig,
+		`"localhost:7233"`, "terraform_data.endpoint.output", 1)+`
+resource "terraform_data" "endpoint" { input = "127.0.0.1:1" }
+resource "temporalns_worker_deployment" "test" {}
+data "temporalns_worker_deployment" "test" { name = "existing" }
+`, "", "")
+	if output := runTerraform(1, "plan"); !strings.Contains(output, "must be known before") || strings.Contains(output, "panic") {
+		t.Fatalf("expected an error about the unknown endpoint:\n%s", output)
+	}
 }
 
 // checkVersionMetadata compares the fake service's metadata with the expected text values.

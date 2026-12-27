@@ -1,9 +1,5 @@
 ## Unreleased
 
-UPGRADE NOTES:
-
-* `temporalns_schedule` now manages Workflow timeouts, retry policy, memo, and search attributes. If any of these were set outside Terraform, the next plan removes them unless you add them to the configuration.
-
 FEATURES:
 
 * **New Resource:** `temporalns_task_queue_config`
@@ -11,6 +7,7 @@ FEATURES:
 * **New Data Source:** `temporalns_worker_deployment`
 * `temporalns_worker_deployment_current` supports an optional Ramping Version.
 * `temporalns_worker_deployment_version` supports `metadata`.
+* `temporalns_schedule` supports Workflow timeouts, a retry policy, a memo, and search attributes. Values set outside Terraform stay unless you configure the field.
 
 ## 0.1.0
 

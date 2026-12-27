@@ -32,8 +32,8 @@ output "current_build_id" {
 ### Read-Only
 
 - `current_build_id` (String) Build ID of the Current Version. Null when there is none.
-- `ramping_build_id` (String) Build ID of the Ramping Version. Null when there is none.
-- `ramping_percentage` (Number) Percentage of new Workflows sent to the Ramping Version. Null when nothing is ramping.
+- `ramping_build_id` (String) Build ID of the Ramping Version. Null when there is none, or when the ramp goes to unversioned Workers.
+- `ramping_percentage` (Number) Percentage of new Workflows sent to the ramp. Null when nothing is ramping.
 - `versions` (Attributes List) Versions in the Worker Deployment. (see [below for nested schema](#nestedatt--versions))
 
 <a id="nestedatt--versions"></a>

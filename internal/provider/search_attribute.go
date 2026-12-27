@@ -2,9 +2,11 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -15,12 +17,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/api/workflowservice/v1"
 )
 
 var (
 	_ resource.ResourceWithConfigure      = &searchAttributeResource{}
 	_ resource.ResourceWithValidateConfig = &searchAttributeResource{}
 	_ resource.ResourceWithImportState    = &searchAttributeResource{}
+	_ resource.ResourceWithModifyPlan     = &searchAttributeResource{}
 
 	searchAttributeTypes = []enumspb.IndexedValueType{
 		enumspb.INDEXED_VALUE_TYPE_BOOL, enumspb.INDEXED_VALUE_TYPE_DATETIME, enumspb.INDEXED_VALUE_TYPE_DOUBLE,
@@ -30,8 +34,9 @@ var (
 )
 
 type searchAttributeResource struct {
-	namespace       string
+	workflowServiceConnection
 	operatorService operatorservice.OperatorServiceClient
+	registration    *sync.Mutex
 }
 
 type searchAttributeModel struct {
@@ -52,14 +57,14 @@ func (*searchAttributeResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"type": schema.StringAttribute{
-				Required: true, Description: "Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute.",
+				Required: true, Description: "Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute, which isn't supported with Elasticsearch.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 		},
 	}
 }
 
-func (r *searchAttributeResource) Configure(_ context.Context, request resource.ConfigureRequest, response *resource.ConfigureResponse) {
+func (r *searchAttributeResource) Configure(ctx context.Context, request resource.ConfigureRequest, response *resource.ConfigureResponse) {
 	if request.ProviderData == nil {
 		return
 	}
@@ -68,8 +73,31 @@ func (r *searchAttributeResource) Configure(_ context.Context, request resource.
 		response.Diagnostics.AddError("Invalid provider configuration", "A Temporal client and Namespace are required.")
 		return
 	}
-	r.namespace = resourceData.namespace
+	r.workflowServiceConnection.Configure(ctx, request, response)
 	r.operatorService = resourceData.temporalClient.OperatorService()
+	r.registration = resourceData.searchAttributeRegistration
+}
+
+// ModifyPlan rejects a type change with Elasticsearch, which keeps the old type for the name after its removal.
+func (r *searchAttributeResource) ModifyPlan(ctx context.Context, request resource.ModifyPlanRequest, response *resource.ModifyPlanResponse) {
+	if request.State.Raw.IsNull() || request.Plan.Raw.IsNull() {
+		return
+	}
+	var plannedAttribute, stateAttribute searchAttributeModel
+	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedAttribute)...)
+	response.Diagnostics.Append(request.State.Get(ctx, &stateAttribute)...)
+	if response.Diagnostics.HasError() || !plannedAttribute.Name.Equal(stateAttribute.Name) || plannedAttribute.Type.Equal(stateAttribute.Type) {
+		return
+	}
+	clusterInfo, err := r.workflowService.GetClusterInfo(ctx, &workflowservice.GetClusterInfoRequest{})
+	if err != nil {
+		response.Diagnostics.AddError("Read Temporal visibility store before changing a search attribute type", err.Error())
+		return
+	}
+	if strings.Contains(clusterInfo.GetVisibilityStore(), "elasticsearch") {
+		response.Diagnostics.AddAttributeError(path.Root("type"), "Unsupported search attribute type change",
+			"Elasticsearch keeps the old type for this name. Add a search attribute with a new name instead.")
+	}
 }
 
 func (*searchAttributeResource) ValidateConfig(ctx context.Context, request resource.ValidateConfigRequest, response *resource.ValidateConfigResponse) {
@@ -95,28 +123,56 @@ func (r *searchAttributeResource) Create(ctx context.Context, request resource.C
 		response.Diagnostics.AddError("Invalid search attribute type", err.Error())
 		return
 	}
-	// Temporal reports success when the name is taken, even with a different type.
-	existingType, err := r.registeredType(ctx, name)
-	if err != nil {
-		response.Diagnostics.AddError("Read Temporal search attributes", err.Error())
-		return
-	}
-	if existingType != enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
-		response.Diagnostics.AddError("Temporal search attribute already exists",
-			fmt.Sprintf("%s is already registered with type %s. Import it to manage it with Terraform.", name, existingType))
-		return
-	}
-	_, err = r.operatorService.AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
-		Namespace:        r.namespace,
-		SearchAttributes: map[string]enumspb.IndexedValueType{name: attributeType},
-	})
-	if err != nil {
+	if err := r.register(ctx, name, attributeType); err != nil {
 		response.Diagnostics.AddError("Create Temporal search attribute", err.Error())
 		return
 	}
-	response.Diagnostics.Append(response.State.Set(ctx, &plannedAttribute)...)
-	if err := r.waitForType(ctx, name, attributeType); err != nil {
+	err = r.waitForType(ctx, name, attributeType)
+	if err != nil {
 		response.Diagnostics.AddError("Wait for Temporal search attribute", err.Error())
+	}
+	var conflict *searchAttributeConflictError
+	if !errors.As(err, &conflict) {
+		response.Diagnostics.Append(response.State.Set(ctx, &plannedAttribute)...)
+	}
+}
+
+type searchAttributeConflictError struct {
+	name string
+	kind enumspb.IndexedValueType
+}
+
+func (e *searchAttributeConflictError) Error() string {
+	return fmt.Sprintf("%s is already registered with type %s. Import it to manage it with Terraform.", e.name, e.kind)
+}
+
+// register adds a search attribute that doesn't exist yet. Temporal reports success when the name is taken, even with a
+// different type, so another client that adds the same name at the same time can go unnoticed.
+func (r *searchAttributeResource) register(ctx context.Context, name string, attributeType enumspb.IndexedValueType) error {
+	r.registration.Lock()
+	defer r.registration.Unlock()
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		existingType, err := r.registeredType(ctx, name)
+		if err != nil {
+			return err
+		}
+		if existingType != enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
+			return &searchAttributeConflictError{name: name, kind: existingType}
+		}
+		_, err = r.operatorService.AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
+			Namespace:        r.namespace,
+			SearchAttributes: map[string]enumspb.IndexedValueType{name: attributeType},
+		})
+		// Another client took the storage field that Temporal picked for this name.
+		if err == nil || attempt == maxAttempts || !strings.Contains(err.Error(), "Generated search attributes mapping unavailable") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 200 * time.Millisecond):
+		}
 	}
 }
 
@@ -194,6 +250,9 @@ func (r *searchAttributeResource) waitForType(ctx context.Context, name string, 
 		actual, err := r.registeredType(deadline, name)
 		if err == nil && actual == expected {
 			return nil
+		}
+		if err == nil && actual != enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED && expected != enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
+			return &searchAttributeConflictError{name: name, kind: actual}
 		}
 		select {
 		case <-deadline.Done():

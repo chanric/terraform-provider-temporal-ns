@@ -43,7 +43,7 @@ func (*taskQueueConfigResource) Metadata(_ context.Context, request resource.Met
 func (*taskQueueConfigResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
 		Description: "Rate limits and fairness weights for one type of a Task Queue. Use one resource per Task Queue and type. " +
-			"It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all.",
+			"It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all. If the Task Queue already has settings, import it first.",
 		Attributes: map[string]schema.Attribute{
 			"task_queue": schema.StringAttribute{
 				Required: true, Description: "Name of the Task Queue.",
@@ -89,15 +89,30 @@ func (*taskQueueConfigResource) ValidateConfig(ctx context.Context, request reso
 		response.Diagnostics.AddAttributeError(path.Root("task_queue_type"), "Invalid Task Queue type", err.Error())
 		return
 	}
-	if parsedType == enumspb.TASK_QUEUE_TYPE_WORKFLOW && (!queueRateLimit.IsNull() || !fairnessKeyRateLimit.IsNull()) {
+	if parsedType == enumspb.TASK_QUEUE_TYPE_WORKFLOW && (isConfigured(queueRateLimit) || isConfigured(fairnessKeyRateLimit)) {
 		response.Diagnostics.AddError("Unsupported rate limit", "Temporal doesn't allow rate limits on Workflow Task Queues. Set only fairness_weight_overrides.")
 	}
+}
+
+func isConfigured(value types.Float64) bool {
+	return !value.IsNull() && !value.IsUnknown()
 }
 
 func (r *taskQueueConfigResource) Create(ctx context.Context, request resource.CreateRequest, response *resource.CreateResponse) {
 	var plannedConfig taskQueueConfigModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedConfig)...)
 	if response.Diagnostics.HasError() {
+		return
+	}
+	existingConfig, err := r.describeConfig(ctx, plannedConfig)
+	if err != nil {
+		response.Diagnostics.AddError("Read Temporal Task Queue configuration", err.Error())
+		return
+	}
+	if existingConfig.GetQueueRateLimit().GetRateLimit() != nil || existingConfig.GetFairnessKeysRateLimitDefault().GetRateLimit() != nil ||
+		len(existingConfig.GetFairnessWeightOverrides()) > 0 {
+		response.Diagnostics.AddError("Temporal Task Queue is already configured", fmt.Sprintf(
+			"Import %s/%s to manage its settings with Terraform.", plannedConfig.TaskQueueType.ValueString(), plannedConfig.TaskQueue.ValueString()))
 		return
 	}
 	if err := r.applyConfig(ctx, plannedConfig); err != nil {
@@ -174,6 +189,19 @@ func (r *taskQueueConfigResource) applyConfig(ctx context.Context, model taskQue
 		return err
 	}
 	updateRequest.Namespace = r.namespace
+	// Temporal counts added and removed weights together against its limit, so send them separately.
+	if len(updateRequest.SetFairnessWeightOverrides) > 0 && len(updateRequest.UnsetFairnessWeightOverrides) > 0 {
+		_, err := r.workflowService.UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
+			Namespace:                    r.namespace,
+			TaskQueue:                    updateRequest.TaskQueue,
+			TaskQueueType:                updateRequest.TaskQueueType,
+			UnsetFairnessWeightOverrides: updateRequest.UnsetFairnessWeightOverrides,
+		})
+		if err != nil {
+			return err
+		}
+		updateRequest.UnsetFairnessWeightOverrides = nil
+	}
 	_, err = r.workflowService.UpdateTaskQueueConfig(ctx, updateRequest)
 	return err
 }

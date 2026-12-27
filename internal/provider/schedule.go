@@ -67,7 +67,8 @@ func (*scheduleResource) Metadata(_ context.Context, request resource.MetadataRe
 
 func (*scheduleResource) Schema(_ context.Context, _ resource.SchemaRequest, response *resource.SchemaResponse) {
 	response.Schema = schema.Schema{
-		Description: "A Schedule that starts a Workflow in the configured Namespace.",
+		Description: "A Schedule that starts a Workflow in the configured Namespace. " +
+			"Omit a Workflow timeout, retry policy, memo, or search attribute field to leave values set outside Terraform alone. Removing one that Terraform managed clears it.",
 		Attributes: map[string]schema.Attribute{
 			"schedule_id": schema.StringAttribute{
 				Required:      true,
@@ -270,12 +271,15 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 		}
 		stateScheduleModel.WorkflowArgsJSON = workflowArgsJSON
 	}
-	if err := stateScheduleModel.refreshWorkflowOptions(workflowAction); err != nil {
-		response.Diagnostics.AddError("Read Workflow options", err.Error())
-		return
+	// Import sets only the Schedule ID.
+	imported := stateScheduleModel.WorkflowType.IsNull()
+	response.Diagnostics.Append(stateScheduleModel.refreshWorkflowOptions(workflowAction, imported)...)
+	if imported || !stateScheduleModel.SearchAttributesJSON.IsNull() {
+		if err := stateScheduleModel.refreshScheduleSearchAttributes(scheduleDescription.SearchAttributes); err != nil {
+			response.Diagnostics.AddError("Read Schedule search attributes", err.Error())
+		}
 	}
-	if err := stateScheduleModel.refreshScheduleSearchAttributes(scheduleDescription.SearchAttributes); err != nil {
-		response.Diagnostics.AddError("Read Schedule search attributes", err.Error())
+	if response.Diagnostics.HasError() {
 		return
 	}
 	stateScheduleModel.WorkflowType = types.StringValue(workflowType)
@@ -319,10 +323,9 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 }
 
 func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRequest, response *resource.UpdateResponse) {
-	var plannedScheduleModel scheduleModel
-	var previousActionLimit types.Int64
+	var plannedScheduleModel, stateScheduleModel scheduleModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedScheduleModel)...)
-	response.Diagnostics.Append(request.State.GetAttribute(ctx, path.Root("action_limit"), &previousActionLimit)...)
+	response.Diagnostics.Append(request.State.Get(ctx, &stateScheduleModel)...)
 	if response.Diagnostics.HasError() {
 		return
 	}
@@ -354,13 +357,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			updatedWorkflowAction.Workflow = plannedWorkflowAction.Workflow
 			updatedWorkflowAction.TaskQueue = plannedWorkflowAction.TaskQueue
 			updatedWorkflowAction.Args = plannedWorkflowAction.Args
-			updatedWorkflowAction.WorkflowExecutionTimeout = plannedWorkflowAction.WorkflowExecutionTimeout
-			updatedWorkflowAction.WorkflowRunTimeout = plannedWorkflowAction.WorkflowRunTimeout
-			updatedWorkflowAction.WorkflowTaskTimeout = plannedWorkflowAction.WorkflowTaskTimeout
-			updatedWorkflowAction.RetryPolicy = plannedWorkflowAction.RetryPolicy
-			updatedWorkflowAction.Memo = plannedWorkflowAction.Memo
-			updatedWorkflowAction.TypedSearchAttributes = plannedWorkflowAction.TypedSearchAttributes
-			updatedWorkflowAction.UntypedSearchAttributes = nil
+			plannedScheduleModel.updateWorkflowOptions(stateScheduleModel, &updatedWorkflowAction, plannedWorkflowAction)
 			updatedScheduleSpec := *currentSchedule.Spec
 			updatedScheduleSpec.Calendars = scheduleSpec.Calendars
 			updatedScheduleSpec.Intervals = scheduleSpec.Intervals
@@ -382,11 +379,15 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			if !plannedScheduleModel.Paused.IsNull() {
 				currentSchedule.State.Paused = plannedScheduleModel.Paused.ValueBool()
 			}
-			if !plannedScheduleModel.ActionLimit.Equal(previousActionLimit) {
+			if !plannedScheduleModel.ActionLimit.Equal(stateScheduleModel.ActionLimit) {
 				currentSchedule.State.LimitedActions = !plannedScheduleModel.ActionLimit.IsNull()
 				currentSchedule.State.RemainingActions = int(plannedScheduleModel.ActionLimit.ValueInt64())
 			}
-			return &client.ScheduleUpdate{Schedule: &currentSchedule, TypedSearchAttributes: &searchAttributes}, nil
+			scheduleUpdate := &client.ScheduleUpdate{Schedule: &currentSchedule}
+			if !plannedScheduleModel.SearchAttributesJSON.IsNull() || !stateScheduleModel.SearchAttributesJSON.IsNull() {
+				scheduleUpdate.TypedSearchAttributes = &searchAttributes
+			}
+			return scheduleUpdate, nil
 		},
 	})
 	if err != nil {

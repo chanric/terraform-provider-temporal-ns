@@ -39,8 +39,8 @@ func (*workerDeploymentDataSource) Schema(_ context.Context, _ datasource.Schema
 		Attributes: map[string]schema.Attribute{
 			"name":               schema.StringAttribute{Required: true, Description: "Name of the Worker Deployment."},
 			"current_build_id":   schema.StringAttribute{Computed: true, Description: "Build ID of the Current Version. Null when there is none."},
-			"ramping_build_id":   schema.StringAttribute{Computed: true, Description: "Build ID of the Ramping Version. Null when there is none."},
-			"ramping_percentage": schema.Float64Attribute{Computed: true, Description: "Percentage of new Workflows sent to the Ramping Version. Null when nothing is ramping."},
+			"ramping_build_id":   schema.StringAttribute{Computed: true, Description: "Build ID of the Ramping Version. Null when there is none, or when the ramp goes to unversioned Workers."},
+			"ramping_percentage": schema.Float64Attribute{Computed: true, Description: "Percentage of new Workflows sent to the ramp. Null when nothing is ramping."},
 			"versions": schema.ListNestedAttribute{
 				Computed: true, Description: "Versions in the Worker Deployment.",
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
@@ -85,6 +85,9 @@ func (d *workerDeploymentDataSource) Read(ctx context.Context, request datasourc
 	}
 	if buildID := routing.GetRampingDeploymentVersion().GetBuildId(); buildID != "" {
 		deploymentData.RampingBuildID = types.StringValue(buildID)
+	}
+	// A percentage without a Build ID ramps to unversioned Workers.
+	if routing.GetRampingDeploymentVersion() != nil || routing.GetRampingVersionPercentage() > 0 {
 		deploymentData.RampingPercentage = refreshFloat32(types.Float64Null(), routing.GetRampingVersionPercentage())
 	}
 	deploymentData.Versions = []workerDeploymentVersionDataModel{}

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -107,6 +108,11 @@ func (r *workerDeploymentCurrentResource) Create(ctx context.Context, request re
 	if response.Diagnostics.HasError() {
 		return
 	}
+	previousDeployment, err := r.describeDeployment(ctx, plannedRouting.DeploymentName.ValueString())
+	if err != nil {
+		response.Diagnostics.AddError("Read Current Temporal Worker Deployment Version", err.Error())
+		return
+	}
 	if err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
@@ -114,10 +120,54 @@ func (r *workerDeploymentCurrentResource) Create(ctx context.Context, request re
 	if plannedRouting.Ramping != nil {
 		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
 			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
+			// Saving state here would taint the resource, and replacing it would clear the live route.
+			if err := r.restoreRouting(ctx, plannedRouting, previousDeployment.GetWorkerDeploymentInfo().GetRoutingConfig()); err != nil {
+				response.Diagnostics.AddError("Restore previous Temporal Worker Deployment routing", fmt.Sprintf(
+					"%s. Check which version is Current. Terraform isn't tracking this route.", err))
+			}
 			return
 		}
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedRouting)...)
+}
+
+// restoreRouting undoes a promotion unless something else has changed the Current Version since.
+func (r *workerDeploymentCurrentResource) restoreRouting(ctx context.Context, routing workerDeploymentCurrentModel, previous *deploymentpb.RoutingConfig) error {
+	promotedBuildID, previousBuildID := routing.BuildID.ValueString(), previous.GetCurrentDeploymentVersion().GetBuildId()
+	if promotedBuildID == previousBuildID {
+		return nil
+	}
+	// Restore the route even when Terraform is interrupted.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	deploymentName := routing.DeploymentName.ValueString()
+	deployment, err := r.describeDeployment(ctx, deploymentName)
+	if err != nil {
+		return err
+	}
+	if deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId() != promotedBuildID {
+		return nil
+	}
+	restored, err := r.workflowService.SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+		Namespace:      r.namespace,
+		DeploymentName: deploymentName,
+		BuildId:        previousBuildID,
+		ConflictToken:  deployment.GetConflictToken(),
+		AllowNoPollers: true,
+	})
+	// Promoting the Ramping Version cleared its ramp.
+	if err != nil || previous.GetRampingDeploymentVersion().GetBuildId() != promotedBuildID {
+		return err
+	}
+	_, err = r.workflowService.SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+		Namespace:      r.namespace,
+		DeploymentName: deploymentName,
+		BuildId:        promotedBuildID,
+		Percentage:     previous.GetRampingVersionPercentage(),
+		ConflictToken:  restored.GetConflictToken(),
+		AllowNoPollers: true,
+	})
+	return err
 }
 
 func (r *workerDeploymentCurrentResource) Read(ctx context.Context, request resource.ReadRequest, response *resource.ReadResponse) {
@@ -136,15 +186,17 @@ func (r *workerDeploymentCurrentResource) Read(ctx context.Context, request reso
 		response.Diagnostics.AddError("Read Current Temporal Worker Deployment Version", err.Error())
 		return
 	}
-	buildID := deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId()
-	if buildID == "" {
+	routing := deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
+	if stateRouting.Ramping != nil {
+		stateRouting.Ramping = refreshRampingVersion(stateRouting.Ramping, routing)
+	}
+	// Keep tracking a managed ramp when the Current Version is cleared, so Terraform can still stop it.
+	buildID := routing.GetCurrentDeploymentVersion().GetBuildId()
+	if buildID == "" && stateRouting.Ramping == nil {
 		response.State.RemoveResource(ctx)
 		return
 	}
 	stateRouting.BuildID = types.StringValue(buildID)
-	if stateRouting.Ramping != nil {
-		stateRouting.Ramping = refreshRampingVersion(stateRouting.Ramping, deployment.GetWorkerDeploymentInfo().GetRoutingConfig())
-	}
 	response.Diagnostics.Append(response.State.Set(ctx, &stateRouting)...)
 }
 
@@ -159,6 +211,8 @@ func (r *workerDeploymentCurrentResource) Update(ctx context.Context, request re
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
 	}
+	// Record the promotion now in case the ramp change fails.
+	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("build_id"), plannedRouting.BuildID)...)
 	if plannedRouting.Ramping != nil {
 		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
 			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
@@ -245,11 +299,16 @@ func (r *workerDeploymentCurrentResource) applyRampingVersion(ctx context.Contex
 func retryMissingTaskQueues(ctx context.Context, changeRouting func(context.Context) error) error {
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	var missingTaskQueuesError error
 	for {
-		err := changeRouting(ctx)
+		err := changeRouting(deadline)
+		if err != nil && deadline.Err() != nil && missingTaskQueuesError != nil {
+			return missingTaskQueuesError
+		}
 		if err == nil || !strings.Contains(err.Error(), "missing active task queues") {
 			return err
 		}
+		missingTaskQueuesError = err
 		select {
 		case <-deadline.Done():
 			return err
@@ -288,6 +347,9 @@ func (r *workerDeploymentCurrentResource) setRampingVersion(ctx context.Context,
 		return err
 	}
 	currentRouting := deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
+	if currentBuildID := currentRouting.GetCurrentDeploymentVersion().GetBuildId(); currentBuildID != routing.BuildID.ValueString() {
+		return fmt.Errorf("the Current Version changed to %q while Terraform was setting the ramp; plan again", currentBuildID)
+	}
 	if currentRouting.GetRampingDeploymentVersion().GetBuildId() == buildID && currentRouting.GetRampingVersionPercentage() == percentage {
 		return nil
 	}

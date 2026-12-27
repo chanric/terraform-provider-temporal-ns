@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"reflect"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	commonpb "go.temporal.io/api/common/v1"
@@ -34,7 +37,7 @@ type workflowRetryPolicyModel struct {
 func workflowRetryPolicySchema() schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		Optional:    true,
-		Description: "Retry policy for Workflows the Schedule starts. Omit it to leave failed Workflows failed. Omitted fields use Temporal's defaults.",
+		Description: "Retry policy for Workflows the Schedule starts. Removing it clears the policy.",
 		Attributes: map[string]schema.Attribute{
 			"initial_interval":    schema.StringAttribute{Optional: true, Description: "Wait before the first retry, as a duration such as 10s. Defaults to 1s."},
 			"backoff_coefficient": schema.Float64Attribute{Optional: true, Description: "Multiplier for the wait after each retry. At least 1. Defaults to 2."},
@@ -62,8 +65,16 @@ func (model scheduleModel) setWorkflowOptions(action *client.ScheduleWorkflowAct
 	if action.RetryPolicy, err = model.WorkflowRetryPolicy.toRetryPolicy(); err != nil {
 		return err
 	}
-	if action.TypedSearchAttributes, err = searchAttributesFromJSON(model.WorkflowSearchAttributesJSON, "workflow_search_attributes_json"); err != nil {
+	searchAttributes, err := searchAttributesFromJSON(model.WorkflowSearchAttributesJSON, "workflow_search_attributes_json")
+	if err != nil {
 		return err
+	}
+	// Payloads without a type let Temporal give the Workflow each attribute's registered type.
+	action.UntypedSearchAttributes = make(map[string]*commonpb.Payload)
+	for key, value := range searchAttributes.GetUntypedValues() {
+		if action.UntypedSearchAttributes[key.GetName()], err = converter.GetDefaultDataConverter().ToPayload(value); err != nil {
+			return err
+		}
 	}
 	memoFields, err := parseJSONObject(model.WorkflowMemoJSON, "workflow_memo_json")
 	if err != nil {
@@ -80,33 +91,83 @@ func (model scheduleModel) setWorkflowOptions(action *client.ScheduleWorkflowAct
 	return nil
 }
 
-func (model *scheduleModel) refreshWorkflowOptions(action *client.ScheduleWorkflowAction) error {
-	model.WorkflowExecutionTimeout = refreshScheduleDuration(model.WorkflowExecutionTimeout, action.WorkflowExecutionTimeout, 0)
-	model.WorkflowRunTimeout = refreshScheduleDuration(model.WorkflowRunTimeout, action.WorkflowRunTimeout, 0)
-	model.WorkflowTaskTimeout = refreshScheduleDuration(model.WorkflowTaskTimeout, action.WorkflowTaskTimeout, 0)
-	model.WorkflowRetryPolicy = refreshWorkflowRetryPolicy(model.WorkflowRetryPolicy, action.RetryPolicy)
+// updateWorkflowOptions copies the options Terraform manages, now or before this update, and leaves the others alone.
+func (model scheduleModel) updateWorkflowOptions(state scheduleModel, current, planned *client.ScheduleWorkflowAction) {
+	if !model.WorkflowExecutionTimeout.IsNull() || !state.WorkflowExecutionTimeout.IsNull() {
+		current.WorkflowExecutionTimeout = planned.WorkflowExecutionTimeout
+	}
+	if !model.WorkflowRunTimeout.IsNull() || !state.WorkflowRunTimeout.IsNull() {
+		current.WorkflowRunTimeout = planned.WorkflowRunTimeout
+	}
+	if !model.WorkflowTaskTimeout.IsNull() || !state.WorkflowTaskTimeout.IsNull() {
+		current.WorkflowTaskTimeout = planned.WorkflowTaskTimeout
+	}
+	if model.WorkflowRetryPolicy != nil || state.WorkflowRetryPolicy != nil {
+		current.RetryPolicy = planned.RetryPolicy
+	}
+	if !model.WorkflowMemoJSON.IsNull() || !state.WorkflowMemoJSON.IsNull() {
+		current.Memo = planned.Memo
+	}
+	if !model.WorkflowSearchAttributesJSON.IsNull() || !state.WorkflowSearchAttributesJSON.IsNull() {
+		current.TypedSearchAttributes = temporal.SearchAttributes{}
+		current.UntypedSearchAttributes = planned.UntypedSearchAttributes
+	}
+}
 
-	memoValues := make(map[string]any, len(action.Memo))
-	for name, value := range action.Memo {
+// refreshWorkflowOptions reads the options Terraform manages, or every option during import.
+func (model *scheduleModel) refreshWorkflowOptions(action *client.ScheduleWorkflowAction, imported bool) diag.Diagnostics {
+	var diagnostics diag.Diagnostics
+	if imported || !model.WorkflowExecutionTimeout.IsNull() {
+		model.WorkflowExecutionTimeout = refreshScheduleDuration(model.WorkflowExecutionTimeout, action.WorkflowExecutionTimeout, 0)
+	}
+	if imported || !model.WorkflowRunTimeout.IsNull() {
+		model.WorkflowRunTimeout = refreshScheduleDuration(model.WorkflowRunTimeout, action.WorkflowRunTimeout, 0)
+	}
+	if imported || !model.WorkflowTaskTimeout.IsNull() {
+		model.WorkflowTaskTimeout = refreshScheduleDuration(model.WorkflowTaskTimeout, action.WorkflowTaskTimeout, 0)
+	}
+	if imported || model.WorkflowRetryPolicy != nil {
+		model.WorkflowRetryPolicy = refreshWorkflowRetryPolicy(model.WorkflowRetryPolicy, action.RetryPolicy)
+	}
+	if imported || !model.WorkflowMemoJSON.IsNull() {
+		memoJSON, err := refreshWorkflowMemo(model.WorkflowMemoJSON, action.Memo)
+		if err != nil {
+			memoJSON = jsontypes.NewNormalizedNull()
+			diagnostics.AddWarning("Workflow memo isn't JSON",
+				fmt.Sprintf("Terraform can't read the Schedule's Workflow memo: %s. It stays unchanged unless you set workflow_memo_json, which replaces it.", err))
+		}
+		model.WorkflowMemoJSON = memoJSON
+	}
+	if imported || !model.WorkflowSearchAttributesJSON.IsNull() {
+		if err := model.refreshWorkflowSearchAttributes(action); err != nil {
+			diagnostics.AddError("Read Workflow search attributes", err.Error())
+		}
+	}
+	return diagnostics
+}
+
+func refreshWorkflowMemo(previous jsontypes.Normalized, memo map[string]any) (jsontypes.Normalized, error) {
+	memoValues := make(map[string]any, len(memo))
+	for name, value := range memo {
 		payload, ok := value.(*commonpb.Payload)
 		if !ok {
-			return fmt.Errorf("memo field %q did not contain a Temporal payload", name)
+			return previous, fmt.Errorf("field %q did not contain a Temporal payload", name)
 		}
 		decodedValue, err := decodeJSONPayload(payload)
 		if err != nil {
-			return fmt.Errorf("memo field %q: %w", name, err)
+			return previous, fmt.Errorf("field %q: %w", name, err)
 		}
 		memoValues[name] = decodedValue
 	}
-	var err error
-	if model.WorkflowMemoJSON, err = refreshJSONObject(model.WorkflowMemoJSON, memoValues); err != nil {
-		return err
-	}
+	return refreshJSONObject(previous, memoValues)
+}
 
+func (model *scheduleModel) refreshWorkflowSearchAttributes(action *client.ScheduleWorkflowAction) error {
 	searchAttributes := make(map[string]any)
 	for key, value := range action.TypedSearchAttributes.GetUntypedValues() {
 		searchAttributes[key.GetName()] = value
 	}
+	var err error
 	for name, payload := range action.UntypedSearchAttributes {
 		if searchAttributes[name], err = decodeJSONPayload(payload); err != nil {
 			return fmt.Errorf("search attribute %q: %w", name, err)
@@ -234,6 +295,10 @@ func searchAttributesFromJSON(value jsontypes.Normalized, attribute string) (tem
 			}
 			updates = append(updates, temporal.NewSearchAttributeKeyFloat64(name).ValueSet(number))
 		case []any:
+			// Temporal treats an empty list as no value.
+			if len(typedValue) == 0 {
+				return temporal.SearchAttributes{}, fmt.Errorf("%s field %q must not be an empty list; omit the field instead", attribute, name)
+			}
 			keywords := make([]string, len(typedValue))
 			for index, element := range typedValue {
 				keyword, ok := element.(string)
@@ -265,11 +330,57 @@ func refreshJSONObject(previous jsontypes.Normalized, actual map[string]any) (js
 	if len(actual) == 0 && previous.IsNull() {
 		return previous, nil
 	}
+	if !previous.IsNull() && matchesJSONObject(previous, actual) {
+		return previous, nil
+	}
 	encoded, err := json.Marshal(actual)
 	if err != nil {
 		return previous, err
 	}
 	return jsontypes.NewNormalizedValue(string(encoded)), nil
+}
+
+// matchesJSONObject reports whether the values are the same, ignoring how numbers and times are written.
+func matchesJSONObject(configured jsontypes.Normalized, actual map[string]any) bool {
+	configuredValue, err := decodeJSON([]byte(configured.ValueString()))
+	configuredFields, ok := configuredValue.(map[string]any)
+	if err != nil || !ok || len(configuredFields) != len(actual) {
+		return false
+	}
+	for name, configuredField := range configuredFields {
+		actualField, exists := actual[name]
+		if !exists || !matchesJSONValue(configuredField, actualField) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesJSONValue(configured, actual any) bool {
+	if actualTime, ok := actual.(time.Time); ok {
+		configuredText, isText := configured.(string)
+		configuredTime, err := time.Parse(time.RFC3339Nano, configuredText)
+		return isText && err == nil && configuredTime.Equal(actualTime)
+	}
+	configuredNumber, isNumber := configured.(json.Number)
+	encodedActual, err := json.Marshal(actual)
+	if err != nil {
+		return false
+	}
+	actualValue, err := decodeJSON(encodedActual)
+	if err != nil {
+		return false
+	}
+	if !isNumber {
+		return reflect.DeepEqual(configured, actualValue)
+	}
+	actualNumber, ok := actualValue.(json.Number)
+	if !ok {
+		return false
+	}
+	configuredRational, configuredOK := new(big.Rat).SetString(configuredNumber.String())
+	actualRational, actualOK := new(big.Rat).SetString(actualNumber.String())
+	return configuredOK && actualOK && configuredRational.Cmp(actualRational) == 0
 }
 
 func decodeJSONPayload(payload *commonpb.Payload) (any, error) {

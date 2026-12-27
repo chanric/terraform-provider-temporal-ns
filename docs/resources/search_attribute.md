@@ -25,7 +25,7 @@ resource "temporalns_search_attribute" "team" {
 ### Required
 
 - `name` (String) Name of the search attribute. Changing it replaces the search attribute.
-- `type` (String) Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute.
+- `type` (String) Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute, which isn't supported with Elasticsearch.
 
 ## Import
 

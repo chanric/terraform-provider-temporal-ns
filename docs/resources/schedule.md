@@ -3,12 +3,12 @@
 page_title: "temporalns_schedule Resource - temporalns"
 subcategory: ""
 description: |-
-  A Schedule that starts a Workflow in the configured Namespace.
+  A Schedule that starts a Workflow in the configured Namespace. Omit a Workflow timeout, retry policy, memo, or search attribute field to leave values set outside Terraform alone. Removing one that Terraform managed clears it.
 ---
 
 # temporalns_schedule (Resource)
 
-A Schedule that starts a Workflow in the configured Namespace.
+A Schedule that starts a Workflow in the configured Namespace. Omit a Workflow timeout, retry policy, memo, or search attribute field to leave values set outside Terraform alone. Removing one that Terraform managed clears it.
 
 ## Example Usage
 
@@ -68,7 +68,7 @@ resource "temporalns_schedule" "interval" {
 - `workflow_args_json` (String) JSON array of positional Workflow arguments. Omit it or use an empty array to start the Workflow without arguments.
 - `workflow_execution_timeout` (String) Maximum time for a Workflow, including retries and continue-as-new, as a duration such as 24h. Defaults to no limit.
 - `workflow_memo_json` (String) JSON object of memo fields to attach to each Workflow the Schedule starts.
-- `workflow_retry_policy` (Attributes) Retry policy for Workflows the Schedule starts. Omit it to leave failed Workflows failed. Omitted fields use Temporal's defaults. (see [below for nested schema](#nestedatt--workflow_retry_policy))
+- `workflow_retry_policy` (Attributes) Retry policy for Workflows the Schedule starts. Removing it clears the policy. (see [below for nested schema](#nestedatt--workflow_retry_policy))
 - `workflow_run_timeout` (String) Maximum time for a single Workflow run, as a duration such as 1h. Defaults to no limit.
 - `workflow_search_attributes_json` (String) JSON object of search attributes to set on each Workflow the Schedule starts. Each name must be registered in the Namespace.
 - `workflow_task_timeout` (String) Maximum time for a Worker to process one Workflow Task, as a duration such as 10s. Omit it to use Temporal's default.

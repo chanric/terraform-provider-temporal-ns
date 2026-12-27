@@ -3,12 +3,12 @@
 page_title: "temporalns_task_queue_config Resource - temporalns"
 subcategory: ""
 description: |-
-  Rate limits and fairness weights for one type of a Task Queue. Use one resource per Task Queue and type. It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all.
+  Rate limits and fairness weights for one type of a Task Queue. Use one resource per Task Queue and type. It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all. If the Task Queue already has settings, import it first.
 ---
 
 # temporalns_task_queue_config (Resource)
 
-Rate limits and fairness weights for one type of a Task Queue. Use one resource per Task Queue and type. It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all.
+Rate limits and fairness weights for one type of a Task Queue. Use one resource per Task Queue and type. It manages every setting, so an omitted one is removed from the Task Queue. Destroying the resource removes them all. If the Task Queue already has settings, import it first.
 
 ## Example Usage
 

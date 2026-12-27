@@ -163,6 +163,9 @@ workflow_memo_json              = jsonencode({ owner = "Ada" })
 workflow_search_attributes_json = jsonencode({ Team = "billing" })
 ```
 
+Omit a field to leave a value set outside Terraform alone. Removing a field that
+Terraform managed clears it.
+
 `search_attributes_json` labels the Schedule itself, so you can find it when
 listing Schedules. Each search attribute must already be registered in the
 Namespace. Use lists of strings for `KeywordList` and RFC 3339 text for
@@ -322,7 +325,7 @@ resource "temporalns_task_queue_config" "billing" {
 
 `queue_rate_limit` overrides the limit set by Workers. The resource manages
 every setting on that Task Queue and type, so applying it removes any setting
-you omit. Workflow Task Queues accept only `fairness_weight_overrides`. Import
+you omit. If the Task Queue already has settings, import it first. Workflow Task Queues accept only `fairness_weight_overrides`. Import
 with the type first, such as `Activity/billing`.
 
 ## Search attributes
@@ -330,7 +333,8 @@ with the type first, such as `Activity/billing`.
 `temporalns_search_attribute` registers a custom search attribute in
 self-hosted Temporal. For Temporal Cloud, use
 [`temporalcloud_namespace_search_attribute`](https://registry.terraform.io/providers/temporalio/temporalcloud/latest/docs/resources/namespace_search_attribute).
-Changing the type replaces the search attribute. With Elasticsearch, search
+Changing the type replaces the search attribute. Elasticsearch doesn't support
+that, so add a search attribute with a new name instead. With Elasticsearch, search
 attributes can be shared by the whole cluster, so removing one can affect other
 Namespaces.
 

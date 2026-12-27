@@ -1,13 +1,22 @@
 package provider
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestRefreshFloat32(t *testing.T) {
@@ -76,9 +85,83 @@ func TestRefreshWorkflowRetryPolicy(t *testing.T) {
 }
 
 func TestSearchAttributesFromJSONRejectsUnsupportedValues(t *testing.T) {
-	for _, value := range []string{`[]`, `null`, `{"Team":null}`, `{"Team":{}}`, `{"Team":[1]}`} {
+	for _, value := range []string{`[]`, `null`, `{"Team":null}`, `{"Team":{}}`, `{"Team":[1]}`, `{"Team":[]}`} {
 		if _, err := searchAttributesFromJSON(jsontypes.NewNormalizedValue(value), "search_attributes_json"); err == nil {
 			t.Errorf("expected %s to be rejected", value)
 		}
 	}
+}
+
+func TestRefreshJSONObjectKeepsEquivalentConfiguration(t *testing.T) {
+	configured := jsontypes.NewNormalizedValue(`{"Price":1.0,"Due":"2027-01-02T03:04:05+00:00","Tags":["a"]}`)
+	due := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	refreshed, err := refreshJSONObject(configured, map[string]any{"Price": 1.0, "Due": due, "Tags": []string{"a"}})
+	if err != nil || refreshed != configured {
+		t.Errorf("expected equivalent values to keep the configuration, got %s, %v", refreshed, err)
+	}
+	refreshed, err = refreshJSONObject(configured, map[string]any{"Price": 1.5, "Due": due, "Tags": []string{"a"}})
+	if err != nil || refreshed == configured {
+		t.Errorf("expected a changed number to show as drift, got %s, %v", refreshed, err)
+	}
+}
+
+func TestTaskQueueConfigSeparatesWeightChanges(t *testing.T) {
+	service := &taskQueueConfigClient{weights: map[string]float32{"old": 1}}
+	resource := &taskQueueConfigResource{workflowServiceConnection{workflowService: service}}
+	err := resource.applyConfig(context.Background(), taskQueueConfigModel{
+		TaskQueue: types.StringValue("billing"), TaskQueueType: types.StringValue("Activity"),
+		FairnessWeightOverrides: map[string]types.Float64{"new": types.Float64Value(2)},
+	})
+	if err != nil || len(service.updates) != 2 ||
+		len(service.updates[0].GetUnsetFairnessWeightOverrides()) != 1 || len(service.updates[0].GetSetFairnessWeightOverrides()) != 0 ||
+		len(service.updates[1].GetUnsetFairnessWeightOverrides()) != 0 || len(service.updates[1].GetSetFairnessWeightOverrides()) != 1 {
+		t.Errorf("expected removals and then additions, got %v, %v", service.updates, err)
+	}
+}
+
+type taskQueueConfigClient struct {
+	workflowservice.WorkflowServiceClient
+	weights map[string]float32
+	updates []*workflowservice.UpdateTaskQueueConfigRequest
+}
+
+func (c *taskQueueConfigClient) DescribeTaskQueue(context.Context, *workflowservice.DescribeTaskQueueRequest, ...grpc.CallOption) (*workflowservice.DescribeTaskQueueResponse, error) {
+	return &workflowservice.DescribeTaskQueueResponse{Config: &taskqueuepb.TaskQueueConfig{FairnessWeightOverrides: c.weights}}, nil
+}
+
+func (c *taskQueueConfigClient) UpdateTaskQueueConfig(_ context.Context, request *workflowservice.UpdateTaskQueueConfigRequest, _ ...grpc.CallOption) (*workflowservice.UpdateTaskQueueConfigResponse, error) {
+	c.updates = append(c.updates, proto.CloneOf(request))
+	return &workflowservice.UpdateTaskQueueConfigResponse{}, nil
+}
+
+func TestRegisterSearchAttribute(t *testing.T) {
+	service := &searchAttributeClient{addErrors: []error{serviceerror.NewUnavailable("Generated search attributes mapping unavailable."), nil}}
+	resource := &searchAttributeResource{operatorService: service, registration: &sync.Mutex{}}
+	if err := resource.register(context.Background(), "Team", enumspb.INDEXED_VALUE_TYPE_KEYWORD); err != nil || service.adds != 2 {
+		t.Errorf("expected a storage conflict to be retried, got %d requests, %v", service.adds, err)
+	}
+	service.registered = map[string]enumspb.IndexedValueType{"Team": enumspb.INDEXED_VALUE_TYPE_INT}
+	var conflict *searchAttributeConflictError
+	if err := resource.register(context.Background(), "Team", enumspb.INDEXED_VALUE_TYPE_KEYWORD); !errors.As(err, &conflict) {
+		t.Errorf("expected an existing name to be a conflict, got %v", err)
+	}
+	if err := resource.waitForType(context.Background(), "Team", enumspb.INDEXED_VALUE_TYPE_KEYWORD); !errors.As(err, &conflict) {
+		t.Errorf("expected another type to be a conflict, got %v", err)
+	}
+}
+
+type searchAttributeClient struct {
+	operatorservice.OperatorServiceClient
+	registered map[string]enumspb.IndexedValueType
+	addErrors  []error
+	adds       int
+}
+
+func (c *searchAttributeClient) ListSearchAttributes(context.Context, *operatorservice.ListSearchAttributesRequest, ...grpc.CallOption) (*operatorservice.ListSearchAttributesResponse, error) {
+	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: c.registered}, nil
+}
+
+func (c *searchAttributeClient) AddSearchAttributes(context.Context, *operatorservice.AddSearchAttributesRequest, ...grpc.CallOption) (*operatorservice.AddSearchAttributesResponse, error) {
+	c.adds++
+	return &operatorservice.AddSearchAttributesResponse{}, c.addErrors[c.adds-1]
 }
