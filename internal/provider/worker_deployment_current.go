@@ -16,6 +16,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -108,22 +109,22 @@ func (r *workerDeploymentCurrentResource) Create(ctx context.Context, request re
 	if response.Diagnostics.HasError() {
 		return
 	}
-	previousDeployment, err := r.describeDeployment(ctx, plannedRouting.DeploymentName.ValueString())
+	previousRouting, err := r.applyCurrentVersion(ctx, plannedRouting)
 	if err != nil {
-		response.Diagnostics.AddError("Read Current Temporal Worker Deployment Version", err.Error())
-		return
-	}
-	if err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
 	}
 	if plannedRouting.Ramping != nil {
-		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
+		promoted, err := r.describeDeployment(ctx, plannedRouting.DeploymentName.ValueString())
+		if err == nil {
+			err = r.applyRampingVersion(ctx, plannedRouting)
+		}
+		if err != nil {
 			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
 			// Saving state here would taint the resource, and replacing it would clear the live route.
-			if err := r.restoreRouting(ctx, plannedRouting, previousDeployment.GetWorkerDeploymentInfo().GetRoutingConfig()); err != nil {
+			if err := r.restoreRouting(ctx, plannedRouting, previousRouting, promoted.GetWorkerDeploymentInfo().GetRoutingConfig()); err != nil {
 				response.Diagnostics.AddError("Restore previous Temporal Worker Deployment routing", fmt.Sprintf(
-					"%s. Check which version is Current. Terraform isn't tracking this route.", err))
+					"%s. Check the Deployment's routing. Terraform isn't tracking it.", err))
 			}
 			return
 		}
@@ -131,27 +132,29 @@ func (r *workerDeploymentCurrentResource) Create(ctx context.Context, request re
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedRouting)...)
 }
 
-// restoreRouting undoes a promotion unless something else has changed the Current Version since.
-func (r *workerDeploymentCurrentResource) restoreRouting(ctx context.Context, routing workerDeploymentCurrentModel, previous *deploymentpb.RoutingConfig) error {
-	promotedBuildID, previousBuildID := routing.BuildID.ValueString(), previous.GetCurrentDeploymentVersion().GetBuildId()
-	if promotedBuildID == previousBuildID {
+// restoreRouting undoes this resource's promotion. It fails if the routing has changed since then. A nil previous
+// routing means the version was already Current.
+func (r *workerDeploymentCurrentResource) restoreRouting(ctx context.Context, planned workerDeploymentCurrentModel, previous, promoted *deploymentpb.RoutingConfig) error {
+	if previous == nil {
 		return nil
 	}
 	// Restore the route even when Terraform is interrupted.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	deploymentName := routing.DeploymentName.ValueString()
+	deploymentName, promotedBuildID := planned.DeploymentName.ValueString(), planned.BuildID.ValueString()
 	deployment, err := r.describeDeployment(ctx, deploymentName)
 	if err != nil {
 		return err
 	}
-	if deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId() != promotedBuildID {
-		return nil
+	// Compare the routing instead of the conflict token, which also changes when Workers start.
+	if promoted.GetCurrentDeploymentVersion().GetBuildId() != promotedBuildID ||
+		!proto.Equal(deployment.GetWorkerDeploymentInfo().GetRoutingConfig(), promoted) {
+		return fmt.Errorf("the routing changed after Terraform made %s Current, so it wasn't restored", promotedBuildID)
 	}
 	restored, err := r.workflowService.SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 		Namespace:      r.namespace,
 		DeploymentName: deploymentName,
-		BuildId:        previousBuildID,
+		BuildId:        previous.GetCurrentDeploymentVersion().GetBuildId(),
 		ConflictToken:  deployment.GetConflictToken(),
 		AllowNoPollers: true,
 	})
@@ -207,12 +210,17 @@ func (r *workerDeploymentCurrentResource) Update(ctx context.Context, request re
 	if response.Diagnostics.HasError() {
 		return
 	}
-	if err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
+	if _, err := r.applyCurrentVersion(ctx, plannedRouting); err != nil {
 		response.Diagnostics.AddError("Set Current Temporal Worker Deployment Version", err.Error())
 		return
 	}
 	// Record the promotion now in case the ramp change fails.
 	response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("build_id"), plannedRouting.BuildID)...)
+	// Promoting the Ramping Version clears its ramp.
+	if stateRouting.Ramping != nil && stateRouting.Ramping.BuildID.Equal(plannedRouting.BuildID) {
+		var noRamp *rampingVersionModel
+		response.Diagnostics.Append(response.State.SetAttribute(ctx, path.Root("ramping"), noRamp)...)
+	}
 	if plannedRouting.Ramping != nil {
 		if err := r.applyRampingVersion(ctx, plannedRouting); err != nil {
 			response.Diagnostics.AddError("Set Ramping Temporal Worker Deployment Version", err.Error())
@@ -284,9 +292,15 @@ func (r *workerDeploymentCurrentResource) describeDeployment(ctx context.Context
 	})
 }
 
-// applyCurrentVersion promotes a version and waits for its Workers when needed.
-func (r *workerDeploymentCurrentResource) applyCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
-	return retryMissingTaskQueues(ctx, func(ctx context.Context) error { return r.setCurrentVersion(ctx, routing) })
+// applyCurrentVersion promotes a version and waits for its Workers when needed. It returns the routing it replaced, or
+// nil if the version was already Current.
+func (r *workerDeploymentCurrentResource) applyCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) (*deploymentpb.RoutingConfig, error) {
+	var previousRouting *deploymentpb.RoutingConfig
+	err := retryMissingTaskQueues(ctx, func(ctx context.Context) (err error) {
+		previousRouting, err = r.setCurrentVersion(ctx, routing)
+		return err
+	})
+	return previousRouting, err
 }
 
 // applyRampingVersion ramps a version and waits for its Workers when needed.
@@ -297,37 +311,22 @@ func (r *workerDeploymentCurrentResource) applyRampingVersion(ctx context.Contex
 // retryMissingTaskQueues retries a routing change for up to five minutes. Temporal refuses while the version has yet to
 // poll a Task Queue that the Current Version is serving, so this gives a newly registered version time to start its Workers.
 func retryMissingTaskQueues(ctx context.Context, changeRouting func(context.Context) error) error {
-	deadline, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	var missingTaskQueuesError error
-	for {
-		err := changeRouting(deadline)
-		if err != nil && deadline.Err() != nil && missingTaskQueuesError != nil {
-			return missingTaskQueuesError
-		}
-		if err == nil || !strings.Contains(err.Error(), "missing active task queues") {
-			return err
-		}
-		missingTaskQueuesError = err
-		select {
-		case <-deadline.Done():
-			return err
-		case <-time.After(5 * time.Second):
-		}
-	}
+	isMissing := func(err error) bool { return strings.Contains(err.Error(), "missing active task queues") }
+	return retryTransient(ctx, 5*time.Minute, 5*time.Second, isMissing, changeRouting)
 }
 
-func (r *workerDeploymentCurrentResource) setCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {
+func (r *workerDeploymentCurrentResource) setCurrentVersion(ctx context.Context, routing workerDeploymentCurrentModel) (*deploymentpb.RoutingConfig, error) {
 	deploymentName, buildID := routing.DeploymentName.ValueString(), routing.BuildID.ValueString()
 	if !validWorkerDeploymentName(deploymentName) || strings.TrimSpace(buildID) == "" {
-		return serviceerror.NewInvalidArgument("Set a valid deployment_name and a non-empty build_id.")
+		return nil, serviceerror.NewInvalidArgument("Set a valid deployment_name and a non-empty build_id.")
 	}
 	deployment, err := r.describeDeployment(ctx, deploymentName)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if deployment.GetWorkerDeploymentInfo().GetRoutingConfig().GetCurrentDeploymentVersion().GetBuildId() == buildID {
-		return nil
+	previousRouting := deployment.GetWorkerDeploymentInfo().GetRoutingConfig()
+	if previousRouting.GetCurrentDeploymentVersion().GetBuildId() == buildID {
+		return nil, nil
 	}
 	_, err = r.workflowService.SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
 		Namespace:      r.namespace,
@@ -336,7 +335,10 @@ func (r *workerDeploymentCurrentResource) setCurrentVersion(ctx context.Context,
 		ConflictToken:  deployment.GetConflictToken(),
 		AllowNoPollers: routing.AllowNoPollers.ValueBool(),
 	})
-	return err
+	if previousRouting == nil {
+		previousRouting = &deploymentpb.RoutingConfig{}
+	}
+	return previousRouting, err
 }
 
 func (r *workerDeploymentCurrentResource) setRampingVersion(ctx context.Context, routing workerDeploymentCurrentModel) error {

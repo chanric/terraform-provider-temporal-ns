@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -60,7 +62,7 @@ func (*taskQueueConfigResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional: true, Description: "Default maximum tasks per second for each fairness key, scaled by the key's weight.",
 			},
 			"fairness_weight_overrides": schema.MapAttribute{
-				Optional: true, ElementType: types.Float64Type, Description: "Weight for each fairness key. Overrides the weight set on the task.",
+				Optional: true, ElementType: types.Float64Type, Description: "Weight for each fairness key, greater than zero. Overrides the weight set on the task.",
 			},
 		},
 	}
@@ -75,6 +77,7 @@ func (*taskQueueConfigResource) ValidateConfig(ctx context.Context, request reso
 	if response.Diagnostics.HasError() {
 		return
 	}
+	response.Diagnostics.Append(validateFairnessWeights(ctx, request.Config)...)
 	if queueRateLimit.ValueFloat64() < 0 {
 		response.Diagnostics.AddAttributeError(path.Root("queue_rate_limit"), "Invalid rate limit", "Set queue_rate_limit to zero or more.")
 	}
@@ -92,6 +95,23 @@ func (*taskQueueConfigResource) ValidateConfig(ctx context.Context, request reso
 	if parsedType == enumspb.TASK_QUEUE_TYPE_WORKFLOW && (isConfigured(queueRateLimit) || isConfigured(fairnessKeyRateLimit)) {
 		response.Diagnostics.AddError("Unsupported rate limit", "Temporal doesn't allow rate limits on Workflow Task Queues. Set only fairness_weight_overrides.")
 	}
+}
+
+func validateFairnessWeights(ctx context.Context, config tfsdk.Config) diag.Diagnostics {
+	const maxKeyLength = 64
+	attributePath := path.Root("fairness_weight_overrides")
+	var weights types.Map
+	diagnostics := config.GetAttribute(ctx, attributePath, &weights)
+	for key, element := range weights.Elements() {
+		if key == "" || len(key) > maxKeyLength {
+			diagnostics.AddAttributeError(attributePath.AtMapKey(key), "Invalid fairness key", fmt.Sprintf("Use a key from 1 to %d bytes long.", maxKeyLength))
+		}
+		weight, ok := element.(types.Float64)
+		if ok && !weight.IsUnknown() && float32(weight.ValueFloat64()) <= 0 {
+			diagnostics.AddAttributeError(attributePath.AtMapKey(key), "Invalid fairness weight", "Set a weight greater than zero.")
+		}
+	}
+	return diagnostics
 }
 
 func isConfigured(value types.Float64) bool {
@@ -115,7 +135,7 @@ func (r *taskQueueConfigResource) Create(ctx context.Context, request resource.C
 			"Import %s/%s to manage its settings with Terraform.", plannedConfig.TaskQueueType.ValueString(), plannedConfig.TaskQueue.ValueString()))
 		return
 	}
-	if err := r.applyConfig(ctx, plannedConfig); err != nil {
+	if err := r.updateConfig(ctx, plannedConfig, existingConfig); err != nil {
 		response.Diagnostics.AddError("Configure Temporal Task Queue", err.Error())
 		return
 	}
@@ -184,14 +204,21 @@ func (r *taskQueueConfigResource) applyConfig(ctx context.Context, model taskQue
 	if err != nil {
 		return err
 	}
+	return r.updateConfig(ctx, model, currentConfig)
+}
+
+// updateConfig sends the differences from the given configuration, so Create removes nothing it hasn't checked.
+func (r *taskQueueConfigResource) updateConfig(ctx context.Context, model taskQueueConfigModel, currentConfig *taskqueuepb.TaskQueueConfig) error {
 	updateRequest, err := model.toUpdateRequest(currentConfig)
 	if err != nil || updateRequest == nil {
 		return err
 	}
 	updateRequest.Namespace = r.namespace
-	// Temporal counts added and removed weights together against its limit, so send them separately.
-	if len(updateRequest.SetFairnessWeightOverrides) > 0 && len(updateRequest.UnsetFairnessWeightOverrides) > 0 {
-		_, err := r.workflowService.UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
+	_, err = r.workflowService.UpdateTaskQueueConfig(ctx, updateRequest)
+	// Temporal counts added and removed weights together against its limit, so a large replacement needs two requests.
+	if err != nil && strings.Contains(err.Error(), "too many fairness weight overrides in request") &&
+		len(updateRequest.SetFairnessWeightOverrides) > 0 && len(updateRequest.UnsetFairnessWeightOverrides) > 0 {
+		_, err = r.workflowService.UpdateTaskQueueConfig(ctx, &workflowservice.UpdateTaskQueueConfigRequest{
 			Namespace:                    r.namespace,
 			TaskQueue:                    updateRequest.TaskQueue,
 			TaskQueueType:                updateRequest.TaskQueueType,
@@ -201,8 +228,8 @@ func (r *taskQueueConfigResource) applyConfig(ctx context.Context, model taskQue
 			return err
 		}
 		updateRequest.UnsetFairnessWeightOverrides = nil
+		_, err = r.workflowService.UpdateTaskQueueConfig(ctx, updateRequest)
 	}
-	_, err = r.workflowService.UpdateTaskQueueConfig(ctx, updateRequest)
 	return err
 }
 

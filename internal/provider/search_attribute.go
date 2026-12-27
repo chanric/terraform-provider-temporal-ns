@@ -86,7 +86,11 @@ func (r *searchAttributeResource) ModifyPlan(ctx context.Context, request resour
 	var plannedAttribute, stateAttribute searchAttributeModel
 	response.Diagnostics.Append(request.Plan.Get(ctx, &plannedAttribute)...)
 	response.Diagnostics.Append(request.State.Get(ctx, &stateAttribute)...)
-	if response.Diagnostics.HasError() || !plannedAttribute.Name.Equal(stateAttribute.Name) || plannedAttribute.Type.Equal(stateAttribute.Type) {
+	if response.Diagnostics.HasError() {
+		return
+	}
+	nameMayStay := plannedAttribute.Name.IsUnknown() || plannedAttribute.Name.Equal(stateAttribute.Name)
+	if !nameMayStay || plannedAttribute.Type.Equal(stateAttribute.Type) {
 		return
 	}
 	clusterInfo, err := r.workflowService.GetClusterInfo(ctx, &workflowservice.GetClusterInfoRequest{})
@@ -94,7 +98,13 @@ func (r *searchAttributeResource) ModifyPlan(ctx context.Context, request resour
 		response.Diagnostics.AddError("Read Temporal visibility store before changing a search attribute type", err.Error())
 		return
 	}
-	if strings.Contains(clusterInfo.GetVisibilityStore(), "elasticsearch") {
+	if !strings.Contains(clusterInfo.GetVisibilityStore(), "elasticsearch") {
+		return
+	}
+	if plannedAttribute.Name.IsUnknown() || plannedAttribute.Type.IsUnknown() {
+		response.Diagnostics.AddError("Unknown search attribute change",
+			"Elasticsearch doesn't support changing the type for a name. Use a name and type known at plan time to replace a search attribute.")
+	} else {
 		response.Diagnostics.AddAttributeError(path.Root("type"), "Unsupported search attribute type change",
 			"Elasticsearch keeps the old type for this name. Add a search attribute with a new name instead.")
 	}
@@ -207,25 +217,27 @@ func (r *searchAttributeResource) Delete(ctx context.Context, request resource.D
 		return
 	}
 	name := stateAttribute.Name.ValueString()
-	attributeType, err := r.registeredType(ctx, name)
-	if err != nil {
-		response.Diagnostics.AddError("Read Temporal search attribute before delete", err.Error())
-		return
-	}
-	if attributeType == enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
-		return
-	}
-	_, err = r.operatorService.RemoveSearchAttributes(ctx, &operatorservice.RemoveSearchAttributesRequest{
-		Namespace:        r.namespace,
-		SearchAttributes: []string{name},
-	})
-	if err != nil {
+	if err := r.unregister(ctx, name); err != nil {
 		response.Diagnostics.AddError("Delete Temporal search attribute", err.Error())
 		return
 	}
 	if err := r.waitForType(ctx, name, enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED); err != nil {
 		response.Diagnostics.AddError("Wait for Temporal search attribute removal", err.Error())
 	}
+}
+
+func (r *searchAttributeResource) unregister(ctx context.Context, name string) error {
+	r.registration.Lock()
+	defer r.registration.Unlock()
+	attributeType, err := r.registeredType(ctx, name)
+	if err != nil || attributeType == enumspb.INDEXED_VALUE_TYPE_UNSPECIFIED {
+		return err
+	}
+	_, err = r.operatorService.RemoveSearchAttributes(ctx, &operatorservice.RemoveSearchAttributesRequest{
+		Namespace:        r.namespace,
+		SearchAttributes: []string{name},
+	})
+	return err
 }
 
 func (*searchAttributeResource) ImportState(ctx context.Context, request resource.ImportStateRequest, response *resource.ImportStateResponse) {

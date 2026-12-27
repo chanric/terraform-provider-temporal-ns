@@ -198,7 +198,7 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 		response.Diagnostics.AddError("Invalid Workflow settings", err.Error())
 		return
 	}
-	searchAttributes, err := searchAttributesFromJSON(plannedScheduleModel.SearchAttributesJSON, "search_attributes_json")
+	searchAttributes, err := plannedScheduleModel.scheduleSearchAttributes()
 	if err != nil {
 		response.Diagnostics.AddError("Invalid Schedule search attributes", err.Error())
 		return
@@ -208,7 +208,7 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 		paused = plannedScheduleModel.Paused.ValueBool()
 	}
 	var scheduleHandle client.ScheduleHandle
-	err = retryUnknownSearchAttribute(ctx, func() error {
+	err = retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
 		var err error
 		scheduleHandle, err = r.scheduleClient.Create(ctx, client.ScheduleOptions{
 			ID:                    plannedScheduleModel.ScheduleID.ValueString(),
@@ -248,7 +248,7 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 	if response.Diagnostics.HasError() {
 		return
 	}
-	scheduleDescription, err := r.scheduleClient.GetHandle(ctx, stateScheduleModel.ScheduleID.ValueString()).Describe(ctx)
+	scheduleDescription, err := describeSchedule(ctx, r.scheduleClient.GetHandle(ctx, stateScheduleModel.ScheduleID.ValueString()))
 	var scheduleNotFoundError *serviceerror.NotFound
 	if errors.As(err, &scheduleNotFoundError) {
 		response.State.RemoveResource(ctx)
@@ -276,10 +276,8 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 		}
 		stateScheduleModel.WorkflowArgsJSON = workflowArgsJSON
 	}
-	// Import sets only the Schedule ID.
-	imported := stateScheduleModel.WorkflowType.IsNull()
-	response.Diagnostics.Append(stateScheduleModel.refreshWorkflowOptions(workflowAction, imported)...)
-	if imported || !stateScheduleModel.SearchAttributesJSON.IsNull() {
+	response.Diagnostics.Append(stateScheduleModel.refreshWorkflowOptions(workflowAction)...)
+	if !stateScheduleModel.SearchAttributesJSON.IsNull() {
 		if err := stateScheduleModel.refreshScheduleSearchAttributes(scheduleDescription.SearchAttributes); err != nil {
 			response.Diagnostics.AddError("Read Schedule search attributes", err.Error())
 		}
@@ -344,7 +342,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 		response.Diagnostics.AddError("Invalid Workflow settings", err.Error())
 		return
 	}
-	searchAttributes, err := searchAttributesFromJSON(plannedScheduleModel.SearchAttributesJSON, "search_attributes_json")
+	searchAttributes, err := plannedScheduleModel.scheduleSearchAttributes()
 	if err != nil {
 		response.Diagnostics.AddError("Invalid Schedule search attributes", err.Error())
 		return
@@ -395,7 +393,9 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			return scheduleUpdate, nil
 		},
 	}
-	err = retryUnknownSearchAttribute(ctx, func() error { return scheduleHandle.Update(ctx, updateOptions) })
+	err = retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
+		return recoverScheduleDecoding(func() error { return scheduleHandle.Update(ctx, updateOptions) })
+	})
 	if err != nil {
 		response.Diagnostics.AddError("Update Temporal Schedule", err.Error())
 		return

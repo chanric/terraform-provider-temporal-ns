@@ -17,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
@@ -26,6 +27,7 @@ const (
 	defaultRetryInitialInterval    = time.Second
 	defaultRetryBackoffCoefficient = 2.0
 	defaultRetryMaximumMultiplier  = 100
+	maxExactFloat64Integer         = 1 << 53
 )
 
 type workflowRetryPolicyModel struct {
@@ -74,9 +76,15 @@ func (model scheduleModel) setWorkflowOptions(action *client.ScheduleWorkflowAct
 	// Payloads without a type let Temporal give the Workflow each attribute's registered type.
 	action.UntypedSearchAttributes = make(map[string]*commonpb.Payload)
 	for key, value := range searchAttributes.GetUntypedValues() {
-		if action.UntypedSearchAttributes[key.GetName()], err = converter.GetDefaultDataConverter().ToPayload(value); err != nil {
+		payload, err := converter.GetDefaultDataConverter().ToPayload(value)
+		if err != nil {
 			return err
 		}
+		// Temporal accepts a one-item list for other types, but the SDK can't read it back as one of them.
+		if key.GetValueType() == enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST {
+			payload.Metadata["type"] = []byte(key.GetValueType().String())
+		}
+		action.UntypedSearchAttributes[key.GetName()] = payload
 	}
 	memoFields, err := parseJSONObject(model.WorkflowMemoJSON, "workflow_memo_json")
 	if err != nil {
@@ -116,31 +124,31 @@ func (model scheduleModel) updateWorkflowOptions(state scheduleModel, current, p
 	}
 }
 
-// refreshWorkflowOptions reads the options Terraform manages, or every option during import.
-func (model *scheduleModel) refreshWorkflowOptions(action *client.ScheduleWorkflowAction, imported bool) diag.Diagnostics {
+// refreshWorkflowOptions reads the options Terraform manages.
+func (model *scheduleModel) refreshWorkflowOptions(action *client.ScheduleWorkflowAction) diag.Diagnostics {
 	var diagnostics diag.Diagnostics
-	if imported || !model.WorkflowExecutionTimeout.IsNull() {
+	if !model.WorkflowExecutionTimeout.IsNull() {
 		model.WorkflowExecutionTimeout = refreshScheduleDuration(model.WorkflowExecutionTimeout, action.WorkflowExecutionTimeout, 0)
 	}
-	if imported || !model.WorkflowRunTimeout.IsNull() {
+	if !model.WorkflowRunTimeout.IsNull() {
 		model.WorkflowRunTimeout = refreshScheduleDuration(model.WorkflowRunTimeout, action.WorkflowRunTimeout, 0)
 	}
-	if imported || !model.WorkflowTaskTimeout.IsNull() {
+	if !model.WorkflowTaskTimeout.IsNull() {
 		model.WorkflowTaskTimeout = refreshScheduleDuration(model.WorkflowTaskTimeout, action.WorkflowTaskTimeout, 0)
 	}
-	if imported || model.WorkflowRetryPolicy != nil {
+	if model.WorkflowRetryPolicy != nil {
 		model.WorkflowRetryPolicy = refreshWorkflowRetryPolicy(model.WorkflowRetryPolicy, action.RetryPolicy)
 	}
-	if imported || !model.WorkflowMemoJSON.IsNull() {
+	if !model.WorkflowMemoJSON.IsNull() {
 		memoJSON, err := refreshWorkflowMemo(model.WorkflowMemoJSON, action.Memo)
 		if err != nil {
 			memoJSON = jsontypes.NewNormalizedNull()
 			diagnostics.AddWarning("Workflow memo isn't JSON",
-				fmt.Sprintf("Terraform can't read the Schedule's Workflow memo: %s. It stays unchanged unless you set workflow_memo_json, which replaces it.", err))
+				fmt.Sprintf("Terraform can't read the Schedule's Workflow memo: %s. Applying workflow_memo_json replaces it.", err))
 		}
 		model.WorkflowMemoJSON = memoJSON
 	}
-	if imported || !model.WorkflowSearchAttributesJSON.IsNull() {
+	if !model.WorkflowSearchAttributesJSON.IsNull() {
 		if err := model.refreshWorkflowSearchAttributes(action); err != nil {
 			diagnostics.AddError("Read Workflow search attributes", err.Error())
 		}
@@ -319,26 +327,51 @@ func searchAttributesFromJSON(value jsontypes.Normalized, attribute string) (tem
 
 // retryUnknownSearchAttribute retries for up to 30 seconds while Temporal doesn't recognize a search attribute.
 // Temporal checks names against a cache, which takes a few seconds to include a newly registered one.
-func retryUnknownSearchAttribute(ctx context.Context, call func() error) error {
-	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	for {
-		err := call()
-		if err == nil || !isUnknownSearchAttribute(err) {
+func retryUnknownSearchAttribute(ctx context.Context, call func(context.Context) error) error {
+	return retryTransient(ctx, 30*time.Second, 500*time.Millisecond, isUnknownSearchAttribute, call)
+}
+
+// describeSchedule reads a Schedule. The SDK panics when a search attribute's value doesn't match its registered type.
+func describeSchedule(ctx context.Context, scheduleHandle client.ScheduleHandle) (*client.ScheduleDescription, error) {
+	var description *client.ScheduleDescription
+	err := retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
+		return recoverScheduleDecoding(func() (err error) {
+			description, err = scheduleHandle.Describe(ctx)
 			return err
+		})
+	})
+	return description, err
+}
+
+func recoverScheduleDecoding(call func() error) (err error) {
+	defer func() {
+		if reason := recover(); reason != nil {
+			err = fmt.Errorf("a search attribute value on the Schedule doesn't match its registered type: %v", reason)
 		}
-		select {
-		case <-deadline.Done():
-			return err
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
+	}()
+	return call()
 }
 
 func isUnknownSearchAttribute(err error) bool {
 	message := err.Error()
 	return strings.Contains(message, "has no mapping defined for search attribute") ||
 		(strings.Contains(message, "search attribute ") && strings.Contains(message, " is not defined"))
+}
+
+// scheduleSearchAttributes returns the search attributes of the Schedule itself.
+func (model scheduleModel) scheduleSearchAttributes() (temporal.SearchAttributes, error) {
+	const attribute = "search_attributes_json"
+	searchAttributes, err := searchAttributesFromJSON(model.SearchAttributesJSON, attribute)
+	if err != nil {
+		return searchAttributes, err
+	}
+	for key, value := range searchAttributes.GetUntypedValues() {
+		// Temporal converts these numbers to float64 when it updates a Schedule.
+		if integer, ok := value.(int64); ok && (integer > maxExactFloat64Integer || integer < -maxExactFloat64Integer) {
+			return searchAttributes, fmt.Errorf("%s field %q must be from -%d to %d", attribute, key.GetName(), maxExactFloat64Integer, maxExactFloat64Integer)
+		}
+	}
+	return searchAttributes, nil
 }
 
 func parseJSONObject(value jsontypes.Normalized, attribute string) (map[string]json.RawMessage, error) {

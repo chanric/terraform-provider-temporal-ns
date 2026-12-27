@@ -142,6 +142,12 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 		response.Diagnostics.AddError("Invalid Temporal scaling group", err.Error())
 		return
 	}
+	for key, value := range plannedVersion.Metadata {
+		if value.IsNull() {
+			response.Diagnostics.AddAttributeError(path.Root("metadata").AtMapKey(key), "Invalid metadata", "Set a string, or remove the key.")
+			return
+		}
+	}
 	err = r.createVersion(ctx, &workflowservice.CreateWorkerDeploymentVersionRequest{
 		Namespace:         r.namespace,
 		DeploymentVersion: plannedVersion.deploymentVersion(),
@@ -156,6 +162,7 @@ func (r *workerDeploymentVersionResource) Create(ctx context.Context, request re
 	}
 	if err := r.updateMetadata(ctx, plannedVersion, nil); err != nil {
 		response.Diagnostics.AddError("Set Temporal Worker Deployment Version metadata", err.Error())
+		plannedVersion.Metadata = nil
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedVersion)...)
 }

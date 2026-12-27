@@ -324,6 +324,8 @@ locals {
 
 		runTerraform(0, "state", "rm", "temporalns_schedule.test")
 		runTerraform(0, "import", retryPolicy, "temporalns_schedule.test", "integration-options")
+		runTerraform(0, "plan", "-detailed-exitcode", "-var=configured=false")
+		runTerraform(0, "apply", "-auto-approve", retryPolicy)
 		runTerraform(0, "plan", "-detailed-exitcode", retryPolicy)
 
 		runTerraform(0, "apply", "-auto-approve", "-var=configured=false")
@@ -365,10 +367,8 @@ locals {
 			t.Fatalf("expected external settings to be preserved, got %+v and %+v", description, action)
 		}
 		runTerraform(0, "state", "rm", "temporalns_schedule.test")
-		imported := runTerraform(0, "import", "-var=configured=false", "temporalns_schedule.test", "integration-options")
-		if !strings.Contains(imported, "Workflow memo isn't JSON") {
-			t.Fatalf("expected a warning about the unreadable memo:\n%s", imported)
-		}
+		runTerraform(0, "import", "-var=configured=false", "temporalns_schedule.test", "integration-options")
+		runTerraform(0, "plan", "-detailed-exitcode", "-var=configured=false", "-var=task_queue=other")
 		runTerraform(0, "destroy", "-auto-approve")
 	})
 
@@ -385,9 +385,10 @@ resource "temporalns_schedule" "test" {
   workflow_id                     = "integration-new-attribute"
   workflow_type                   = "Greeting"
   task_queue                      = "integration-new-attribute"
-  intervals                       = ["24h"]
+  cron                            = ["0 9 * * *"]
   search_attributes_json          = jsonencode({ for name, attribute in temporalns_search_attribute.test : name => "a" })
-  workflow_search_attributes_json = jsonencode({ for name, attribute in temporalns_search_attribute.test : name => "b" })
+  # Temporal accepts a one-item list for a Keyword attribute.
+  workflow_search_attributes_json = jsonencode({ for name, attribute in temporalns_search_attribute.test : name => ["b"] })
 }
 `)
 		// The first apply creates the Schedule and the second updates it, each with an attribute added in the same apply.

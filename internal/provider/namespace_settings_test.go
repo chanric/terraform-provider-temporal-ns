@@ -106,24 +106,41 @@ func TestRefreshJSONObjectKeepsEquivalentConfiguration(t *testing.T) {
 	}
 }
 
-func TestTaskQueueConfigSeparatesWeightChanges(t *testing.T) {
-	service := &taskQueueConfigClient{weights: map[string]float32{"old": 1}}
-	resource := &taskQueueConfigResource{workflowServiceConnection{workflowService: service}}
-	err := resource.applyConfig(context.Background(), taskQueueConfigModel{
-		TaskQueue: types.StringValue("billing"), TaskQueueType: types.StringValue("Activity"),
-		FairnessWeightOverrides: map[string]types.Float64{"new": types.Float64Value(2)},
-	})
-	if err != nil || len(service.updates) != 2 ||
-		len(service.updates[0].GetUnsetFairnessWeightOverrides()) != 1 || len(service.updates[0].GetSetFairnessWeightOverrides()) != 0 ||
-		len(service.updates[1].GetUnsetFairnessWeightOverrides()) != 0 || len(service.updates[1].GetSetFairnessWeightOverrides()) != 1 {
-		t.Errorf("expected removals and then additions, got %v, %v", service.updates, err)
+func TestTaskQueueConfigReplacesWeights(t *testing.T) {
+	tooMany := serviceerror.NewInvalidArgument("too many fairness weight overrides in request: got 1200, maximum 1000")
+	invalid := serviceerror.NewInvalidArgument("invalid fairness weight")
+	for _, testCase := range []struct {
+		name      string
+		firstErr  error
+		wantErr   error
+		wantCalls int
+	}{
+		{name: "sends one request", wantCalls: 1},
+		{name: "splits a request over the limit", firstErr: tooMany, wantCalls: 3},
+		{name: "keeps the old weights after another error", firstErr: invalid, wantErr: invalid, wantCalls: 1},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			service := &taskQueueConfigClient{weights: map[string]float32{"old": 1}, firstErr: testCase.firstErr}
+			resource := &taskQueueConfigResource{workflowServiceConnection{workflowService: service}}
+			err := resource.applyConfig(t.Context(), taskQueueConfigModel{
+				TaskQueue: types.StringValue("billing"), TaskQueueType: types.StringValue("Activity"),
+				FairnessWeightOverrides: map[string]types.Float64{"new": types.Float64Value(2)},
+			})
+			if err != testCase.wantErr || len(service.updates) != testCase.wantCalls {
+				t.Fatalf("got %d requests, %v", len(service.updates), err)
+			}
+			if first := service.updates[0]; len(first.GetSetFairnessWeightOverrides()) != 1 || len(first.GetUnsetFairnessWeightOverrides()) != 1 {
+				t.Errorf("expected the first request to hold every change, got %v", first)
+			}
+		})
 	}
 }
 
 type taskQueueConfigClient struct {
 	workflowservice.WorkflowServiceClient
-	weights map[string]float32
-	updates []*workflowservice.UpdateTaskQueueConfigRequest
+	weights  map[string]float32
+	firstErr error
+	updates  []*workflowservice.UpdateTaskQueueConfigRequest
 }
 
 func (c *taskQueueConfigClient) DescribeTaskQueue(context.Context, *workflowservice.DescribeTaskQueueRequest, ...grpc.CallOption) (*workflowservice.DescribeTaskQueueResponse, error) {
@@ -132,6 +149,9 @@ func (c *taskQueueConfigClient) DescribeTaskQueue(context.Context, *workflowserv
 
 func (c *taskQueueConfigClient) UpdateTaskQueueConfig(_ context.Context, request *workflowservice.UpdateTaskQueueConfigRequest, _ ...grpc.CallOption) (*workflowservice.UpdateTaskQueueConfigResponse, error) {
 	c.updates = append(c.updates, proto.CloneOf(request))
+	if len(c.updates) == 1 && c.firstErr != nil {
+		return nil, c.firstErr
+	}
 	return &workflowservice.UpdateTaskQueueConfigResponse{}, nil
 }
 
@@ -184,7 +204,7 @@ func TestRetryUnknownSearchAttribute(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start, calls := time.Now(), 0
-				err := retryUnknownSearchAttribute(t.Context(), func() error {
+				err := retryUnknownSearchAttribute(t.Context(), func(context.Context) error {
 					calls++
 					return testCase.errs[min(calls, len(testCase.errs))-1]
 				})
@@ -193,5 +213,20 @@ func TestRetryUnknownSearchAttribute(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestScheduleSearchAttributesRejectInexactIntegers(t *testing.T) {
+	for value, wantErr := range map[string]bool{`{"ID":9007199254740992}`: false, `{"ID":9007199254740993}`: true} {
+		_, err := scheduleModel{SearchAttributesJSON: jsontypes.NewNormalizedValue(value)}.scheduleSearchAttributes()
+		if (err != nil) != wantErr {
+			t.Errorf("%s: got %v", value, err)
+		}
+	}
+}
+
+func TestRecoverScheduleDecoding(t *testing.T) {
+	if err := recoverScheduleDecoding(func() error { panic("unable to decode") }); err == nil {
+		t.Error("expected a decoding panic to become an error")
 	}
 }

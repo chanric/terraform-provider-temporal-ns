@@ -4,7 +4,11 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -43,7 +47,7 @@ func TestApplyCurrentVersion(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			client := &promotionClient{errs: testCase.errs}
 			current := &workerDeploymentCurrentResource{workflowServiceConnection{workflowService: client}}
-			err := current.applyCurrentVersion(context.Background(), workerDeploymentCurrentModel{
+			_, err := current.applyCurrentVersion(context.Background(), workerDeploymentCurrentModel{
 				DeploymentName: types.StringValue("worker"), BuildID: types.StringValue("build-2"),
 			})
 			if err != testCase.wantErr {
@@ -56,6 +60,77 @@ func TestApplyCurrentVersion(t *testing.T) {
 			}
 			if calls != testCase.wantCalls {
 				t.Errorf("got conflict tokens %q, want %q", calls, testCase.wantCalls)
+			}
+		})
+	}
+}
+
+// routingClient fails every ramp and can promote a version on behalf of another client.
+type routingClient struct {
+	workflowservice.WorkflowServiceClient
+	current        string
+	promoteOnFirst string
+	changeOnRamp   string
+	otherRamp      bool
+	ramping        *deploymentpb.WorkerDeploymentVersion
+	describes      int
+}
+
+func (c *routingClient) DescribeWorkerDeployment(context.Context, *workflowservice.DescribeWorkerDeploymentRequest, ...grpc.CallOption) (*workflowservice.DescribeWorkerDeploymentResponse, error) {
+	c.describes++
+	if c.describes == 1 && c.promoteOnFirst != "" {
+		c.current = c.promoteOnFirst
+	}
+	return &workflowservice.DescribeWorkerDeploymentResponse{WorkerDeploymentInfo: &deploymentpb.WorkerDeploymentInfo{
+		RoutingConfig: &deploymentpb.RoutingConfig{
+			CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{BuildId: c.current},
+			RampingDeploymentVersion: c.ramping,
+		},
+	}}, nil
+}
+
+func (c *routingClient) SetWorkerDeploymentCurrentVersion(_ context.Context, request *workflowservice.SetWorkerDeploymentCurrentVersionRequest, _ ...grpc.CallOption) (*workflowservice.SetWorkerDeploymentCurrentVersionResponse, error) {
+	c.current = request.GetBuildId()
+	return &workflowservice.SetWorkerDeploymentCurrentVersionResponse{}, nil
+}
+
+func (c *routingClient) SetWorkerDeploymentRampingVersion(context.Context, *workflowservice.SetWorkerDeploymentRampingVersionRequest, ...grpc.CallOption) (*workflowservice.SetWorkerDeploymentRampingVersionResponse, error) {
+	if c.changeOnRamp != "" {
+		c.current = c.changeOnRamp
+	}
+	if c.otherRamp {
+		c.ramping = &deploymentpb.WorkerDeploymentVersion{BuildId: "build-e"}
+	}
+	return nil, serviceerror.NewNotFound("ramp target not found")
+}
+
+func TestCreateRestoresOnlyItsOwnPromotion(t *testing.T) {
+	for _, testCase := range []struct {
+		name        string
+		service     *routingClient
+		wantCurrent string
+	}{
+		{name: "restores its promotion", service: &routingClient{current: "build-a"}, wantCurrent: "build-a"},
+		{name: "keeps another client's promotion", service: &routingClient{current: "build-a", promoteOnFirst: "build-b"}, wantCurrent: "build-b"},
+		{name: "keeps a later change", service: &routingClient{current: "build-a", changeOnRamp: "build-d"}, wantCurrent: "build-d"},
+		{name: "keeps the route under a later ramp", service: &routingClient{current: "build-a", otherRamp: true}, wantCurrent: "build-b"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			current := &workerDeploymentCurrentResource{workflowServiceConnection{workflowService: testCase.service}}
+			var schemaResponse resource.SchemaResponse
+			current.Schema(t.Context(), resource.SchemaRequest{}, &schemaResponse)
+			plan := tfsdk.Plan{Schema: schemaResponse.Schema, Raw: tftypes.NewValue(schemaResponse.Schema.Type().TerraformType(t.Context()), nil)}
+			if diagnostics := plan.Set(t.Context(), &workerDeploymentCurrentModel{
+				DeploymentName: types.StringValue("worker"), BuildID: types.StringValue("build-b"), AllowNoPollers: types.BoolValue(true),
+				Ramping: &rampingVersionModel{BuildID: types.StringValue("build-c"), Percentage: types.Float64Value(10)},
+			}); diagnostics.HasError() {
+				t.Fatal(diagnostics)
+			}
+			response := resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema, Raw: tftypes.NewValue(plan.Raw.Type(), nil)}}
+			current.Create(t.Context(), resource.CreateRequest{Plan: plan}, &response)
+			if !response.Diagnostics.HasError() || !response.State.Raw.IsNull() || testCase.service.current != testCase.wantCurrent {
+				t.Errorf("got Current %q, state %v, diagnostics %v; want Current %q and no state",
+					testCase.service.current, response.State.Raw, response.Diagnostics, testCase.wantCurrent)
 			}
 		})
 	}

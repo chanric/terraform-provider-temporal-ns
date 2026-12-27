@@ -37,7 +37,7 @@ resource "temporalns_task_queue_config" "billing" {
 ### Optional
 
 - `fairness_key_rate_limit` (Number) Default maximum tasks per second for each fairness key, scaled by the key's weight.
-- `fairness_weight_overrides` (Map of Number) Weight for each fairness key. Overrides the weight set on the task.
+- `fairness_weight_overrides` (Map of Number) Weight for each fairness key, greater than zero. Overrides the weight set on the task.
 - `queue_rate_limit` (Number) Maximum tasks per second for the whole Task Queue. Overrides the limit set by Workers. Set to 0 to stop dispatching tasks.
 
 ## Import

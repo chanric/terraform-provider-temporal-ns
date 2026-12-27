@@ -180,6 +180,8 @@ canonical timing spec, so import represents an existing cron Schedule using
 its returned calendar or interval. Use the imported state to write matching
 Terraform configuration. Simple weekly calendars can be imported using the
 existing `hour`, `minute`, and `days_of_week` fields.
+Import doesn't manage `paused`, Workflow timeouts, the retry policy, the memo, or
+search attributes until you configure them. Until then, Terraform leaves them alone.
 Import writes time bounds in UTC and exclusions in canonical calendar JSON.
 
 Set up a [local build](#run-a-local-build), then run these commands in

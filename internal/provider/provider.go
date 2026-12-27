@@ -25,7 +25,7 @@ type temporalProvider struct {
 type temporalResourceData struct {
 	namespace      string
 	temporalClient client.Client
-	// searchAttributeRegistration serializes requests that would otherwise compete for the same storage field.
+	// searchAttributeRegistration keeps concurrent changes from overwriting each other in Temporal.
 	searchAttributeRegistration *sync.Mutex
 }
 
