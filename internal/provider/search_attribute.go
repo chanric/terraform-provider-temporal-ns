@@ -57,7 +57,7 @@ func (*searchAttributeResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"type": schema.StringAttribute{
-				Required: true, Description: "Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute, which isn't supported with Elasticsearch.",
+				Required: true, Description: "Type of the search attribute. One of Bool, Datetime, Double, Int, Keyword, KeywordList, or Text. Changing it replaces the search attribute. With Elasticsearch, only Keyword to KeywordList is supported.",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 		},
@@ -91,6 +91,11 @@ func (r *searchAttributeResource) ModifyPlan(ctx context.Context, request resour
 	}
 	nameMayStay := plannedAttribute.Name.IsUnknown() || plannedAttribute.Name.Equal(stateAttribute.Name)
 	if !nameMayStay || plannedAttribute.Type.Equal(stateAttribute.Type) {
+		return
+	}
+	// Elasticsearch stores both types the same way.
+	if stateAttribute.Type.ValueString() == enumspb.INDEXED_VALUE_TYPE_KEYWORD.String() &&
+		plannedAttribute.Type.ValueString() == enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST.String() {
 		return
 	}
 	clusterInfo, err := r.workflowService.GetClusterInfo(ctx, &workflowservice.GetClusterInfoRequest{})

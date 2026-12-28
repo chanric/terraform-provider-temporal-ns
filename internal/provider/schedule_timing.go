@@ -378,8 +378,8 @@ func omitDefaultZero(values []int) []int {
 	return values
 }
 
-func readCanonicalCronTiming(ctx context.Context, scheduleHandle client.ScheduleHandle) ([]byte, error) {
-	description, err := describeSchedule(ctx, scheduleHandle)
+func (r *scheduleResource) readCanonicalCronTiming(ctx context.Context, scheduleHandle client.ScheduleHandle) ([]byte, error) {
+	description, err := r.describeSchedule(ctx, scheduleHandle)
 	if err != nil {
 		return nil, err
 	}

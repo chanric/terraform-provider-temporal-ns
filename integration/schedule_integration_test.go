@@ -732,28 +732,6 @@ func startTemporal(t *testing.T, temporalBinary string) (string, client.Client) 
 	return "", nil
 }
 
-func buildTerraformProvider(t *testing.T) string {
-	t.Helper()
-	providerDirectory := t.TempDir()
-	providerBinary := filepath.Join(providerDirectory, "terraform-provider-temporal-ns")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", providerBinary, "..")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build provider: %v\n%s", err, output)
-	}
-
-	cliConfigPath := filepath.Join(providerDirectory, "dev.tfrc")
-	writeFile(t, cliConfigPath, fmt.Sprintf(`
-provider_installation {
-  dev_overrides {
-    "chanric/temporal-ns" = %q
-  }
-  direct {}
-}
-`, filepath.ToSlash(providerDirectory)))
-
-	return cliConfigPath
-}
-
 func configureTerraform(t *testing.T, terraformBinary, cliConfigPath, exampleConfig, temporalAddress, scheduleID string) func(int, ...string) string {
 	t.Helper()
 	directory := t.TempDir()
@@ -762,22 +740,11 @@ func configureTerraform(t *testing.T, terraformBinary, cliConfigPath, exampleCon
 	writeFile(t, filepath.Join(directory, "main.tf"), exampleConfig)
 	return func(expectedExitCode int, args ...string) string {
 		t.Helper()
-		args = append(args, "-no-color")
-		commandContext, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-		defer cancel()
-		terraformCommand := exec.CommandContext(commandContext, terraformBinary, args...)
-		terraformCommand.Dir = directory
-		environment := slices.DeleteFunc(terraformCommand.Environ(), func(entry string) bool {
-			name, _, _ := strings.Cut(entry, "=")
-			return strings.HasPrefix(name, "TF_CLI_ARGS") || strings.HasPrefix(name, "TF_VAR_") ||
-				name == "TF_DATA_DIR" || name == "TF_WORKSPACE"
-		})
-		terraformCommand.Env = append(environment, "TF_CLI_CONFIG_FILE="+cliConfigPath, "TF_IN_AUTOMATION=1", "TEMPORAL_API_KEY=")
-		output, err := terraformCommand.CombinedOutput()
-		if terraformCommand.ProcessState == nil || terraformCommand.ProcessState.ExitCode() != expectedExitCode {
+		output, exitCode, err := runTerraformCommand(t.Context(), 45*time.Second, terraformBinary, cliConfigPath, directory, args...)
+		if exitCode != expectedExitCode {
 			t.Fatalf("terraform %s: expected exit %d, got %v\n%s", strings.Join(args, " "), expectedExitCode, err, output)
 		}
-		return string(output)
+		return output
 	}
 }
 
@@ -845,24 +812,4 @@ func matchesCalendarTimes(ranges []client.ScheduleRange, expected ...int) bool {
 	}
 	slices.Sort(actual)
 	return slices.Equal(slices.Compact(actual), expected)
-}
-
-func findBinary(t *testing.T, environmentVariable, defaultBinary string) string {
-	t.Helper()
-	binary := os.Getenv(environmentVariable)
-	if binary == "" {
-		binary = defaultBinary
-	}
-	path, err := exec.LookPath(binary)
-	if err != nil {
-		t.Fatalf("find %s: %v. Set %s to its executable path", defaultBinary, err, environmentVariable)
-	}
-	return path
-}
-
-func writeFile(t *testing.T, path, contents string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
-		t.Fatal(err)
-	}
 }

@@ -175,11 +175,12 @@ type searchAttributeClient struct {
 	operatorservice.OperatorServiceClient
 	registered map[string]enumspb.IndexedValueType
 	addErrors  []error
+	listErr    error
 	adds       int
 }
 
 func (c *searchAttributeClient) ListSearchAttributes(context.Context, *operatorservice.ListSearchAttributesRequest, ...grpc.CallOption) (*operatorservice.ListSearchAttributesResponse, error) {
-	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: c.registered}, nil
+	return &operatorservice.ListSearchAttributesResponse{CustomAttributes: c.registered}, c.listErr
 }
 
 func (c *searchAttributeClient) AddSearchAttributes(context.Context, *operatorservice.AddSearchAttributesRequest, ...grpc.CallOption) (*operatorservice.AddSearchAttributesResponse, error) {
@@ -190,21 +191,28 @@ func (c *searchAttributeClient) AddSearchAttributes(context.Context, *operatorse
 func TestRetryUnknownSearchAttribute(t *testing.T) {
 	noMapping := serviceerror.NewInvalidArgument("Namespace default has no mapping defined for search attribute Team")
 	notDefined := serviceerror.NewInvalidArgument("search attribute Team is not defined")
+	misspelled := serviceerror.NewInvalidArgument("Namespace default has no mapping defined for search attribute Taem")
 	other := serviceerror.NewInvalidArgument("invalid schedule spec")
 	for _, testCase := range []struct {
 		name     string
 		errs     []error
+		listErr  error
 		wantErr  error
 		wantWait time.Duration
 	}{
-		{name: "waits for the cache", errs: []error{noMapping, notDefined, nil}, wantWait: time.Second},
+		{name: "waits for the cache", errs: []error{noMapping, notDefined, nil}, wantWait: 2 * time.Second},
 		{name: "returns other errors at once", errs: []error{other}, wantErr: other},
-		{name: "gives up on a name that never appears", errs: []error{noMapping}, wantErr: noMapping, wantWait: 30 * time.Second},
+		{name: "returns an unregistered name at once", errs: []error{misspelled}, wantErr: misspelled},
+		{name: "waits when it can't list names", errs: []error{misspelled, nil}, listErr: other, wantWait: time.Second},
+		{name: "gives up after 90 seconds", errs: []error{noMapping}, wantErr: noMapping, wantWait: 90 * time.Second},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				schedule := &scheduleResource{operatorService: &searchAttributeClient{
+					registered: map[string]enumspb.IndexedValueType{"Team": enumspb.INDEXED_VALUE_TYPE_KEYWORD}, listErr: testCase.listErr,
+				}}
 				start, calls := time.Now(), 0
-				err := retryUnknownSearchAttribute(t.Context(), func(context.Context) error {
+				err := schedule.retryUnknownSearchAttribute(t.Context(), func(context.Context) error {
 					calls++
 					return testCase.errs[min(calls, len(testCase.errs))-1]
 				})

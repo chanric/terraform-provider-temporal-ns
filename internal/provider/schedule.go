@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 )
@@ -27,7 +28,9 @@ var (
 )
 
 type scheduleResource struct {
-	scheduleClient client.ScheduleClient
+	namespace       string
+	scheduleClient  client.ScheduleClient
+	operatorService operatorservice.OperatorServiceClient
 }
 
 type scheduleModel struct {
@@ -179,7 +182,9 @@ func (r *scheduleResource) Configure(_ context.Context, request resource.Configu
 		response.Diagnostics.AddError("Invalid provider configuration", "A Temporal Schedule client is required.")
 		return
 	}
+	r.namespace = resourceData.namespace
 	r.scheduleClient = resourceData.temporalClient.ScheduleClient()
+	r.operatorService = resourceData.temporalClient.OperatorService()
 }
 
 func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRequest, response *resource.CreateResponse) {
@@ -208,7 +213,7 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 		paused = plannedScheduleModel.Paused.ValueBool()
 	}
 	var scheduleHandle client.ScheduleHandle
-	err = retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
+	err = r.retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
 		var err error
 		scheduleHandle, err = r.scheduleClient.Create(ctx, client.ScheduleOptions{
 			ID:                    plannedScheduleModel.ScheduleID.ValueString(),
@@ -228,7 +233,7 @@ func (r *scheduleResource) Create(ctx context.Context, request resource.CreateRe
 	}
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedScheduleModel)...)
 	if len(plannedScheduleModel.Cron.Elements()) > 0 {
-		canonicalTiming, err := readCanonicalCronTiming(ctx, scheduleHandle)
+		canonicalTiming, err := r.readCanonicalCronTiming(ctx, scheduleHandle)
 		if err != nil {
 			response.Diagnostics.AddError("Read canonical cron timing after applying Schedule", err.Error())
 			return
@@ -248,7 +253,7 @@ func (r *scheduleResource) Read(ctx context.Context, request resource.ReadReques
 	if response.Diagnostics.HasError() {
 		return
 	}
-	scheduleDescription, err := describeSchedule(ctx, r.scheduleClient.GetHandle(ctx, stateScheduleModel.ScheduleID.ValueString()))
+	scheduleDescription, err := r.describeSchedule(ctx, r.scheduleClient.GetHandle(ctx, stateScheduleModel.ScheduleID.ValueString()))
 	var scheduleNotFoundError *serviceerror.NotFound
 	if errors.As(err, &scheduleNotFoundError) {
 		response.State.RemoveResource(ctx)
@@ -393,7 +398,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 			return scheduleUpdate, nil
 		},
 	}
-	err = retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
+	err = r.retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
 		return recoverScheduleDecoding(func() error { return scheduleHandle.Update(ctx, updateOptions) })
 	})
 	if err != nil {
@@ -403,7 +408,7 @@ func (r *scheduleResource) Update(ctx context.Context, request resource.UpdateRe
 	response.Diagnostics.Append(response.State.Set(ctx, &plannedScheduleModel)...)
 	var canonicalTiming []byte
 	if len(plannedScheduleModel.Cron.Elements()) > 0 {
-		canonicalTiming, err = readCanonicalCronTiming(ctx, scheduleHandle)
+		canonicalTiming, err = r.readCanonicalCronTiming(ctx, scheduleHandle)
 		if err != nil {
 			response.Diagnostics.AddError("Read canonical cron timing after applying Schedule", err.Error())
 			return

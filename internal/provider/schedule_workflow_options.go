@@ -8,7 +8,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
@@ -325,16 +326,38 @@ func searchAttributesFromJSON(value jsontypes.Normalized, attribute string) (tem
 	return temporal.NewSearchAttributes(updates...), nil
 }
 
-// retryUnknownSearchAttribute retries for up to 30 seconds while Temporal doesn't recognize a search attribute.
-// Temporal checks names against a cache, which takes a few seconds to include a newly registered one.
-func retryUnknownSearchAttribute(ctx context.Context, call func(context.Context) error) error {
-	return retryTransient(ctx, 30*time.Second, 500*time.Millisecond, isUnknownSearchAttribute, call)
+// unknownSearchAttribute matches the names in Temporal's errors about search attributes it doesn't recognize.
+var unknownSearchAttribute = regexp.MustCompile(`(?:has no mapping defined for search attribute (\S+)|search attribute (\S+) is not defined)`)
+
+// retryUnknownSearchAttribute retries while Temporal doesn't recognize a registered search attribute. Temporal checks
+// names against a cache, which can take a minute to include a new one with Elasticsearch.
+func (r *scheduleResource) retryUnknownSearchAttribute(ctx context.Context, call func(context.Context) error) error {
+	registered := make(map[string]bool)
+	isTransient := func(err error) bool {
+		match := unknownSearchAttribute.FindStringSubmatch(err.Error())
+		if match == nil {
+			return false
+		}
+		name := match[1] + match[2]
+		if !registered[name] {
+			registered[name] = r.mayBeRegistered(ctx, name)
+		}
+		return registered[name]
+	}
+	return retryTransient(ctx, 90*time.Second, time.Second, isTransient, call)
+}
+
+// mayBeRegistered reports whether Temporal lists the search attribute, or true when the list isn't available.
+func (r *scheduleResource) mayBeRegistered(ctx context.Context, name string) bool {
+	response, err := r.operatorService.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{Namespace: r.namespace})
+	_, exists := response.GetCustomAttributes()[name]
+	return err != nil || exists
 }
 
 // describeSchedule reads a Schedule. The SDK panics when a search attribute's value doesn't match its registered type.
-func describeSchedule(ctx context.Context, scheduleHandle client.ScheduleHandle) (*client.ScheduleDescription, error) {
+func (r *scheduleResource) describeSchedule(ctx context.Context, scheduleHandle client.ScheduleHandle) (*client.ScheduleDescription, error) {
 	var description *client.ScheduleDescription
-	err := retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
+	err := r.retryUnknownSearchAttribute(ctx, func(ctx context.Context) error {
 		return recoverScheduleDecoding(func() (err error) {
 			description, err = scheduleHandle.Describe(ctx)
 			return err
@@ -350,12 +373,6 @@ func recoverScheduleDecoding(call func() error) (err error) {
 		}
 	}()
 	return call()
-}
-
-func isUnknownSearchAttribute(err error) bool {
-	message := err.Error()
-	return strings.Contains(message, "has no mapping defined for search attribute") ||
-		(strings.Contains(message, "search attribute ") && strings.Contains(message, " is not defined"))
 }
 
 // scheduleSearchAttributes returns the search attributes of the Schedule itself.

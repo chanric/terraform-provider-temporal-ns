@@ -168,8 +168,9 @@ Terraform managed clears it.
 
 `search_attributes_json` labels the Schedule itself, so you can find it when
 listing Schedules. Each search attribute must be registered in the
-Namespace, which can happen in the same apply. If Temporal doesn't recognize a
-name, Terraform retries for up to 30 seconds before failing. Use lists of strings for `KeywordList` and RFC 3339 text for
+Namespace, which can happen in the same apply. Temporal can take a
+few seconds to recognize a new name, or about a minute with Elasticsearch, so
+Terraform waits up to 90 seconds. Use lists of strings for `KeywordList` and RFC 3339 text for
 `Datetime`.
 
 ## Import an existing Schedule
@@ -336,8 +337,8 @@ with the type first, such as `Activity/billing`.
 `temporalns_search_attribute` registers a custom search attribute in
 self-hosted Temporal. For Temporal Cloud, use
 [`temporalcloud_namespace_search_attribute`](https://registry.terraform.io/providers/temporalio/temporalcloud/latest/docs/resources/namespace_search_attribute).
-Changing the type replaces the search attribute. Elasticsearch doesn't support
-that, so add a search attribute with a new name instead. With Elasticsearch, search
+Changing the type replaces the search attribute. Elasticsearch only
+supports changing `Keyword` to `KeywordList`. For other changes, add a search attribute with a new name instead. With Elasticsearch, search
 attributes can be shared by the whole cluster, so removing one can affect other
 Namespaces.
 
@@ -387,6 +388,14 @@ because Temporal checks access to the real Lambda or Cloud Run Worker.
 
 Set `TF_ACC_TERRAFORM_PATH` or `TEMPORAL_CLI_PATH` if the respective binary
 is outside your PATH or you want to pin a specific version.
+
+A separate test runs search attributes against Temporal with Elasticsearch in
+Docker. Pull its images first. It removes the containers it starts.
+
+```bash
+for image in temporalio/server:1.33.0 temporalio/admin-tools:1.33.0 elasticsearch:8.5.0 postgres:13.5; do docker pull "$image"; done
+go test -tags=elasticsearch ./integration -count=1 -timeout=30m -v
+```
 
 ## License
 
