@@ -10,7 +10,7 @@ itself, such as Namespaces and users, use the
 | --- | --- |
 | [`temporalns_schedule`](docs/resources/schedule.md) | A Schedule that starts a Workflow. |
 | [`temporalns_worker_deployment`](docs/resources/worker_deployment.md) | A Worker Deployment. |
-| [`temporalns_worker_deployment_version`](docs/resources/worker_deployment_version.md) | A Build ID that runs on AWS Lambda or Google Cloud Run. |
+| [`temporalns_worker_deployment_version`](docs/resources/worker_deployment_version.md) | A Build ID that runs on AWS Lambda, Amazon Bedrock AgentCore Runtime, or Google Cloud Run. |
 | [`temporalns_worker_deployment_current`](docs/resources/worker_deployment_current.md) | Which Build IDs receive new Workflows. |
 | [`temporalns_task_queue_config`](docs/resources/task_queue_config.md) | Rate limits and fairness weights for a Task Queue. |
 | [`temporalns_search_attribute`](docs/resources/search_attribute.md) | A custom search attribute in self-hosted Temporal. |
@@ -240,6 +240,37 @@ terraform import temporalns_worker_deployment_version.worker billing/build-1
 
 Set `metadata = { commit = "abc123" }` to attach text values to a version.
 Terraform manages only the keys you list.
+
+## Amazon Bedrock AgentCore Worker Deployment Version
+
+**Preview.** Build the provider from this branch. To register an existing
+endpoint or deploy the Runtime, Worker, and Schedule together, use the
+[AgentCore preview examples](https://github.com/chanric/temporalns-examples/tree/preview/agentcore).
+
+Use `agent_core` to register a Runtime endpoint for one Build ID. Configure the
+Worker with the same Deployment name and Build ID. Give Temporal the endpoint
+ARN ending in `/runtime-endpoint/<name>`, the IAM role it can assume to invoke
+that endpoint, and the External ID from the role's trust policy.
+The role needs `bedrock-agentcore:GetAgentRuntimeEndpoint` and
+`bedrock-agentcore:InvokeAgentRuntime`. Wait for the endpoint to reach `READY`
+before applying, because Temporal invokes it during registration.
+
+```hcl
+resource "temporalns_worker_deployment_version" "agent_core" {
+  deployment_name = "assistant"
+  build_id        = "build-1"
+
+  agent_core = {
+    endpoint_arn        = "arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/assistant-a1b2c3d4e5/runtime-endpoint/build_1"
+    invocation_role_arn = "arn:aws:iam::111122223333:role/temporal-invocation"
+    external_id         = "my-external-id"
+  }
+}
+```
+
+Temporal Cloud requires pre-release access for AgentCore. Self-hosted
+Temporal requires the Worker Controller and the `aws-agentcore` compute
+provider. [AgentCore deployment guide](https://docs.temporal.io/production-deployment/worker-deployments/serverless-workers/agentcore)
 
 ## Google Cloud Run Worker Deployment Version
 

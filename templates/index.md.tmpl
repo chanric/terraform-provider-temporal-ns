@@ -19,7 +19,7 @@ To create Namespaces or manage users in Temporal Cloud, use the
 | --- | --- |
 | `temporalns_schedule` | When to start a Workflow and which arguments to pass. |
 | `temporalns_worker_deployment` | A named group of Worker versions. |
-| `temporalns_worker_deployment_version` | A Build ID backed by an AWS Lambda function version or a Google Cloud Run Worker Pool. |
+| `temporalns_worker_deployment_version` | A Build ID backed by AWS Lambda, Amazon Bedrock AgentCore Runtime, or Google Cloud Run. |
 | `temporalns_worker_deployment_current` | Which Build IDs receive new Workflows. |
 | `temporalns_task_queue_config` | Rate limits and fairness weights for a Task Queue. |
 | `temporalns_search_attribute` | A custom search attribute in self-hosted Temporal. |

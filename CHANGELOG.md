@@ -8,6 +8,11 @@ FEATURES:
 * `temporalns_worker_deployment_current` supports an optional Ramping Version.
 * `temporalns_worker_deployment_version` supports `metadata`.
 * `temporalns_schedule` supports Workflow timeouts, a retry policy, a memo, and search attributes. Values set outside Terraform stay unless you configure the field.
+* `temporalns_worker_deployment_version` supports Amazon Bedrock AgentCore Runtime endpoints.
+
+BUG FIXES:
+
+* Retries after an AWS or Google Cloud access denial check access again. Previously Temporal could return the first denial for every retry.
 
 ## 0.1.0
 
