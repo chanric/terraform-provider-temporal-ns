@@ -1,13 +1,33 @@
 ## Unreleased
 
-FEATURES:
+### Features
 
-* **New Resource:** `temporalns_task_queue_config`
-* **New Resource:** `temporalns_search_attribute`, for self-hosted Temporal
-* **New Data Source:** `temporalns_worker_deployment`
-* `temporalns_worker_deployment_current` supports an optional Ramping Version.
-* `temporalns_worker_deployment_version` supports `metadata`.
-* `temporalns_schedule` supports Workflow timeouts, a retry policy, a memo, and search attributes. Values set outside Terraform stay unless you configure the field.
+- **Schedule Workflow options.** Set Workflow timeouts, a retry policy, memo,
+  and search attributes on a Schedule. Terraform preserves settings managed
+  elsewhere until you configure those fields.
+- **Task Queue settings.** Manage rate limits and fairness weights with
+  `temporalns_task_queue_config`.
+- **Worker Version rollouts.** Ramp traffic to a new Build ID with
+  `temporalns_worker_deployment_current`, look up routing with the
+  `temporalns_worker_deployment` data source, and attach metadata to versions.
+- **Search Attributes for self-hosted Temporal.** Register custom attributes
+  with `temporalns_search_attribute`.
+
+### Fixes
+
+- A Schedule can use a search attribute created in the same apply. Terraform
+  waits for the registration to reach Temporal's frontend cache.
+- Elasticsearch-backed clusters support changing a search attribute from
+  `Keyword` to `KeywordList` while retaining the existing field mapping.
+- If creating a `temporalns_worker_deployment_current` fails to set the ramp,
+  Terraform tries to restore the previous route when it made the promotion and
+  the routing hasn't changed since. A failed ramp during an update keeps the
+  new Current Version.
+
+### Dependencies
+
+- Update the Temporal API and Go SDK, gRPC, and protobuf. Group Go dependency
+  updates into weekly Dependabot checks.
 
 ## 0.1.0
 

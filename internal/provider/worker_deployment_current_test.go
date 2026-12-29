@@ -135,3 +135,44 @@ func TestCreateRestoresOnlyItsOwnPromotion(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateKeepsPromotionWhenRampFails(t *testing.T) {
+	service := &routingClient{current: "build-a"}
+	current := &workerDeploymentCurrentResource{workflowServiceConnection{workflowService: service}}
+	var schemaResponse resource.SchemaResponse
+	current.Schema(t.Context(), resource.SchemaRequest{}, &schemaResponse)
+	empty := tftypes.NewValue(schemaResponse.Schema.Type().TerraformType(t.Context()), nil)
+
+	state := tfsdk.State{Schema: schemaResponse.Schema, Raw: empty}
+	if diagnostics := state.Set(t.Context(), &workerDeploymentCurrentModel{
+		DeploymentName: types.StringValue("worker"), BuildID: types.StringValue("build-a"), AllowNoPollers: types.BoolValue(true),
+	}); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	plan := tfsdk.Plan{Schema: schemaResponse.Schema, Raw: empty}
+	if diagnostics := plan.Set(t.Context(), &workerDeploymentCurrentModel{
+		DeploymentName: types.StringValue("worker"), BuildID: types.StringValue("build-b"), AllowNoPollers: types.BoolValue(true),
+		Ramping: &rampingVersionModel{BuildID: types.StringValue("build-c"), Percentage: types.Float64Value(10)},
+	}); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+
+	// Terraform starts an update response from the prior state.
+	response := resource.UpdateResponse{State: state}
+	current.Update(t.Context(), resource.UpdateRequest{Plan: plan, State: state}, &response)
+
+	errs := response.Diagnostics.Errors()
+	if len(errs) != 1 || errs[0].Summary() != "Set Ramping Temporal Worker Deployment Version" || errs[0].Detail() != "ramp target not found" {
+		t.Errorf("got diagnostics %v, want only the ramp error", response.Diagnostics)
+	}
+	if service.current != "build-b" {
+		t.Errorf("got live Current %q, want build-b", service.current)
+	}
+	var saved workerDeploymentCurrentModel
+	if diagnostics := response.State.Get(t.Context(), &saved); diagnostics.HasError() {
+		t.Fatal(diagnostics)
+	}
+	if saved.BuildID.ValueString() != "build-b" || saved.Ramping != nil {
+		t.Errorf("got state Build ID %s, ramping %v; want build-b and no ramp", saved.BuildID, saved.Ramping)
+	}
+}

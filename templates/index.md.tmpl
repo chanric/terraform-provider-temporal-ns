@@ -10,6 +10,14 @@ Use `chanric/temporal-ns` to manage Schedules, Worker Deployments, Task Queue
 settings, and search attributes inside an existing Namespace. The provider
 connects to the Namespace endpoint on Temporal Cloud or a self-hosted cluster.
 
+## Choose an example
+
+| Example | What you'll do |
+| --- | --- |
+| [Schedules](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
+| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
+| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
+
 ## What the provider manages
 
 To create Namespaces or manage users in Temporal Cloud, use the
@@ -55,7 +63,7 @@ Set `TEMPORAL_API_KEY` to an API key with access to the Namespace. An explicit
 
 ### Create a local Schedule
 
-Save the [Schedule example](https://github.com/chanric/terraform-provider-temporal-ns/blob/main/examples/schedule/main.tf)
+Save the [Schedule example](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.2.0/examples/schedule/main.tf)
 as `main.tf` in an empty directory. It includes the local provider configuration.
 Keep the dev server running. In a second terminal with `TEMPORAL_API_KEY`
 unset, switch to that directory and create the Schedule in a paused state.
@@ -71,10 +79,7 @@ Run `terraform destroy` in the same directory to remove it.
 
 ### Deploy a Worker
 
-The [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda)
-and [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run)
-examples create a Worker Deployment, register a Build ID, and make that
-version Current.
+Create a Worker Deployment, register a Build ID, and make that version Current.
 
 Use the Deployment's `name` as the version's `deployment_name`. In the
 Current resource, reference the version's `deployment_name` and `build_id`.

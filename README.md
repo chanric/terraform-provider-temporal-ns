@@ -6,6 +6,16 @@ endpoint, so it works with Temporal Cloud and self-hosted Temporal. To manage Te
 itself, such as Namespaces and users, use the
 [Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
 
+## Choose an example
+
+| Example | What you'll do |
+| --- | --- |
+| [Schedules](https://github.com/chanric/temporalns-examples/tree/main/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
+| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
+| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
+
+## What the provider manages
+
 | Resource | Manages |
 | --- | --- |
 | [`temporalns_schedule`](docs/resources/schedule.md) | A Schedule that starts a Workflow. |
@@ -41,8 +51,7 @@ sensitive `api_key` input, which takes precedence. A non-empty key enables TLS.
 For a local server without authentication, leave `TEMPORAL_API_KEY` unset or
 set `api_key = ""`. Client certificates (mTLS) aren't supported.
 
-For complete AWS Lambda and Google Cloud Run deployments in Terraform and
-Pulumi, see [temporalns-examples](https://github.com/chanric/temporalns-examples).
+For the same examples in TypeScript, see the [Pulumi projects](https://github.com/chanric/temporalns-examples/tree/main/pulumi).
 
 ## Schedule timing
 
