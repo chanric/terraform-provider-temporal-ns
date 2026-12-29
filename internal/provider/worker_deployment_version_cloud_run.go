@@ -11,7 +11,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	computepb "go.temporal.io/api/compute/v1"
 	"go.temporal.io/sdk/converter"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -44,7 +43,7 @@ type cloudRunProviderDetails struct {
 func cloudRunScalingGroupSchema() schema.SingleNestedAttribute {
 	return schema.SingleNestedAttribute{
 		Optional:    true,
-		Description: "The default Temporal scaling group for a Google Cloud Run Worker Pool. Set either cloud_run or scaling_group.",
+		Description: "The default Temporal scaling group for a Google Cloud Run Worker Pool.",
 		Attributes: map[string]schema.Attribute{
 			"project_id": schema.StringAttribute{
 				Required: true, Description: "Google Cloud project ID that hosts the Worker Pool.",
@@ -98,18 +97,36 @@ func (model *cloudRunScalingGroupModel) scalerIntegerFields() map[string]*types.
 	}
 }
 
-func (model *cloudRunScalingGroupModel) toComputeScalingGroup() (*computepb.ComputeConfigScalingGroup, error) {
-	details := cloudRunProviderDetails{
+func (model *cloudRunScalingGroupModel) validate() error {
+	for _, value := range []types.String{model.ProjectID, model.Region, model.WorkerPool, model.InvokerServiceAccount} {
+		if strings.TrimSpace(value.ValueString()) == "" {
+			return fmt.Errorf("cloud_run requires project_id, region, worker_pool, and invoker_service_account")
+		}
+	}
+	for key, value := range model.scalerIntegerFields() {
+		if value.ValueInt64() < 0 {
+			return fmt.Errorf("scaler setting %q must be non-negative", key)
+		}
+	}
+	if !model.MaxInstances.IsNull() && model.MaxInstances.ValueInt64() < 1 {
+		return fmt.Errorf("cloud_run.max_instances must be at least 1")
+	}
+	if !model.UtilizationTarget.IsNull() {
+		target := model.UtilizationTarget.ValueFloat64()
+		if math.IsNaN(target) || target <= 0 || target > 1 {
+			return fmt.Errorf("cloud_run.utilization_target must be greater than 0 and at most 1")
+		}
+	}
+	return nil
+}
+
+func (model *cloudRunScalingGroupModel) encode() (*computepb.ComputeConfigScalingGroup, error) {
+	providerPayload, err := converter.GetDefaultDataConverter().ToPayload(cloudRunProviderDetails{
 		ProjectID:      model.ProjectID.ValueString(),
 		Region:         model.Region.ValueString(),
 		WorkerPool:     model.WorkerPool.ValueString(),
 		ServiceAccount: model.InvokerServiceAccount.ValueString(),
-	}
-	if strings.TrimSpace(details.ProjectID) == "" || strings.TrimSpace(details.Region) == "" ||
-		strings.TrimSpace(details.WorkerPool) == "" || strings.TrimSpace(details.ServiceAccount) == "" {
-		return nil, fmt.Errorf("cloud_run requires project_id, region, worker_pool, and invoker_service_account")
-	}
-	providerPayload, err := converter.GetDefaultDataConverter().ToPayload(details)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("encode Cloud Run provider settings: %w", err)
 	}
@@ -127,23 +144,12 @@ func (model *cloudRunScalingGroupModel) scalerPayload() (*commonpb.Payload, erro
 	details := make(map[string]any)
 	for key, value := range model.scalerIntegerFields() {
 		if !value.IsNull() {
-			if value.ValueInt64() < 0 {
-				return nil, fmt.Errorf("scaler setting %q must be non-negative", key)
-			}
 			details[key] = value.ValueInt64()
 		}
 	}
-	if !model.MaxInstances.IsNull() && model.MaxInstances.ValueInt64() < 1 {
-		return nil, fmt.Errorf("cloud_run.max_instances must be at least 1")
-	}
 	if !model.UtilizationTarget.IsNull() {
-		target := model.UtilizationTarget.ValueFloat64()
-		if math.IsNaN(target) || target <= 0 || target > 1 {
-			return nil, fmt.Errorf("cloud_run.utilization_target must be greater than 0 and at most 1")
-		}
-		details["utilization_target"] = target
+		details["utilization_target"] = model.UtilizationTarget.ValueFloat64()
 	}
-
 	if len(details) == 0 {
 		return nil, nil
 	}
@@ -200,23 +206,4 @@ func cloudRunScalingGroupFromCompute(group *computepb.ComputeConfigScalingGroup)
 		}
 	}
 	return model, nil
-}
-
-func cloudRunUpdateMaskPaths(desiredGroup, currentGroup *computepb.ComputeConfigScalingGroup) ([]string, error) {
-	currentModel, err := cloudRunScalingGroupFromCompute(currentGroup)
-	if err != nil {
-		return nil, err
-	}
-	normalizedCurrentGroup, err := currentModel.toComputeScalingGroup()
-	if err != nil {
-		return nil, err
-	}
-	var paths []string
-	if !proto.Equal(desiredGroup.GetProvider().GetDetails(), normalizedCurrentGroup.GetProvider().GetDetails()) {
-		paths = append(paths, "provider.details")
-	}
-	if !proto.Equal(desiredGroup.GetScaler().GetDetails(), normalizedCurrentGroup.GetScaler().GetDetails()) {
-		paths = append(paths, "scaler.details")
-	}
-	return paths, nil
 }

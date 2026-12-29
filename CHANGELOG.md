@@ -1,3 +1,16 @@
+## Unreleased
+
+### Features
+
+- Register an Amazon Bedrock AgentCore Runtime endpoint with `agent_core`.
+- Set `wait_for_task_queues = true` on a Worker Deployment Version to wait up
+  to five minutes for its first registered Task Queue before promotion.
+
+### Fixes
+
+- Retry AWS and Google Cloud access checks with fresh request IDs so Temporal
+  can observe newly propagated IAM permissions.
+
 ## 0.2.0
 
 ### Features

@@ -14,9 +14,10 @@ connects to the Namespace endpoint on Temporal Cloud or a self-hosted cluster.
 
 | Example | What you'll do |
 | --- | --- |
-| [Schedules](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
-| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
-| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/v0.2.0/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
+| [Schedules](https://github.com/chanric/temporalns-examples/tree/main/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
+| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
+| [Amazon Bedrock AgentCore](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-agentcore-full) | Deploy a Runtime, register the Worker, and run a scheduled Workflow. |
+| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
 
 ## What the provider manages
 
@@ -27,7 +28,7 @@ To create Namespaces or manage users in Temporal Cloud, use the
 | --- | --- |
 | `temporalns_schedule` | When to start a Workflow and which arguments to pass. |
 | `temporalns_worker_deployment` | A named group of Worker versions. |
-| `temporalns_worker_deployment_version` | A Build ID backed by an AWS Lambda function version or a Google Cloud Run Worker Pool. |
+| `temporalns_worker_deployment_version` | A Build ID backed by AWS Lambda, Amazon Bedrock AgentCore Runtime, or Google Cloud Run. |
 | `temporalns_worker_deployment_current` | Which Build IDs receive new Workflows. |
 | `temporalns_task_queue_config` | Rate limits and fairness weights for a Task Queue. |
 | `temporalns_search_attribute` | A custom search attribute in self-hosted Temporal. |

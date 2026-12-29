@@ -131,6 +131,9 @@ resource "temporalns_worker_deployment_current" "test" {
 		t.Fatalf("expected scaler update in place:\n%s", updated)
 	}
 	runTerraform(0, "plan", "-detailed-exitcode", "-var=cooloff_ms=150")
+	if paths := workflowService.lastUpdatePaths(); !slices.Equal(paths, []string{"scaler.details"}) {
+		t.Fatalf("expected only the scaler details to change, got %v", paths)
+	}
 
 	workflowService.mu.Lock()
 	drifted, err := converter.GetDefaultDataConverter().ToPayload(map[string]int64{"scale_up_cooloff_ms": 250})
@@ -152,6 +155,19 @@ resource "temporalns_worker_deployment_current" "test" {
 		t.Fatal("removing the scaler setting should reset the default while preserving the Lambda target")
 	}
 	runTerraform(0, "plan", "-detailed-exitcode")
+
+	providerDetails["arn"] = "arn:aws:lambda:us-west-2:123456789012:function:test-worker"
+	unqualified, err := converter.GetDefaultDataConverter().ToPayload(providerDetails)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflowService.mu.Lock()
+	workflowService.config.ScalingGroups["default"].Provider.Details = unqualified
+	workflowService.mu.Unlock()
+	runTerraform(0, "apply", "-auto-approve")
+	if repaired := workflowService.snapshot().GetScalingGroups()["default"]; !proto.Equal(repaired.GetProvider(), created.GetProvider()) {
+		t.Fatal("expected Terraform to restore the numbered Lambda version")
+	}
 
 	commitMetadata := `-var=metadata={"commit"="abc123","release"="v1"}`
 	runTerraform(0, "apply", "-auto-approve", commitMetadata)
@@ -188,9 +204,6 @@ resource "temporalns_worker_deployment_current" "test" {
 	workflowService.mu.Unlock()
 	runTerraform(1, "apply", "-auto-approve", "-var=cooloff_ms=175", `-var=metadata={"release"="v2"}`)
 	checkVersionMetadata(t, workflowService, map[string]string{"release": "v2", "other-tool": "external"})
-	workflowService.mu.Lock()
-	workflowService.pendingVersionUpdateID = ""
-	workflowService.mu.Unlock()
 	runTerraform(0, "apply", "-auto-approve")
 	checkVersionMetadata(t, workflowService, map[string]string{"other-tool": "external"})
 
@@ -215,16 +228,20 @@ resource "temporalns_worker_deployment_current" "test" {
 
 type deploymentVersionTestService struct {
 	workflowservice.UnimplementedWorkflowServiceServer
-	mu                      sync.Mutex
-	deploymentName          string
-	currentBuildID          string
-	versionCreateDenials    []string
-	versionUpdateDenial     string
-	pendingVersionUpdateID  string
-	drainFirstVersionDelete bool
-	pendingVersionCreateID  string
-	config                  *computepb.ComputeConfig
-	metadata                map[string]*commonpb.Payload
+	mu                       sync.Mutex
+	deploymentName           string
+	currentBuildID           string
+	versionCreateDenials     []string
+	versionUpdateDenial      string
+	drainFirstVersionDelete  bool
+	taskQueueReadyOnDescribe int
+	versionDescribes         int
+	failNextVersionDescribe  bool
+	// Temporal returns the same failure for a repeated request ID.
+	deniedRequests map[string]error
+	updatePaths    []string
+	config         *computepb.ComputeConfig
+	metadata       map[string]*commonpb.Payload
 }
 
 func (*deploymentVersionTestService) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
@@ -329,16 +346,14 @@ func (s *deploymentVersionTestService) CreateWorkerDeploymentVersion(_ context.C
 	if s.config != nil {
 		return nil, serviceerror.NewAlreadyExists("Worker Deployment Version already exists")
 	}
-	if s.pendingVersionCreateID != "" && s.pendingVersionCreateID != request.GetRequestId() {
-		return nil, serviceerror.NewInvalidArgument("retry must keep the same request ID")
+	if err := s.deniedRequests[request.GetRequestId()]; err != nil {
+		return nil, err
 	}
 	if len(s.versionCreateDenials) > 0 {
 		denial := s.versionCreateDenials[0]
 		s.versionCreateDenials = s.versionCreateDenials[1:]
-		s.pendingVersionCreateID = request.GetRequestId()
-		return nil, serviceerror.NewFailedPrecondition(denial)
+		return nil, s.deny(request.GetRequestId(), denial)
 	}
-	s.pendingVersionCreateID = ""
 	s.config = proto.CloneOf(request.GetComputeConfig())
 	return &workflowservice.CreateWorkerDeploymentVersionResponse{}, nil
 }
@@ -350,11 +365,18 @@ func (s *deploymentVersionTestService) DescribeWorkerDeploymentVersion(_ context
 	if config == nil || !validTestVersion(request.GetNamespace(), s.deploymentName, request.GetDeploymentVersion()) {
 		return nil, serviceerror.NewNotFound("Worker Deployment Version not found")
 	}
-	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
-		WorkerDeploymentVersionInfo: &deploymentpb.WorkerDeploymentVersionInfo{
-			ComputeConfig: config, Metadata: &deploymentpb.VersionMetadata{Entries: maps.Clone(s.metadata)},
-		},
-	}, nil
+	if s.failNextVersionDescribe {
+		s.failNextVersionDescribe = false
+		return nil, serviceerror.NewInvalidArgument("registration check failed")
+	}
+	s.versionDescribes++
+	info := &deploymentpb.WorkerDeploymentVersionInfo{
+		ComputeConfig: config, Metadata: &deploymentpb.VersionMetadata{Entries: maps.Clone(s.metadata)},
+	}
+	if s.taskQueueReadyOnDescribe > 0 && s.versionDescribes >= s.taskQueueReadyOnDescribe {
+		info.TaskQueueInfos = []*deploymentpb.WorkerDeploymentVersionInfo_VersionTaskQueueInfo{{Name: "payments"}}
+	}
+	return &workflowservice.DescribeWorkerDeploymentVersionResponse{WorkerDeploymentVersionInfo: info}, nil
 }
 
 func (s *deploymentVersionTestService) UpdateWorkerDeploymentVersionComputeConfig(_ context.Context, request *workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest) (*workflowservice.UpdateWorkerDeploymentVersionComputeConfigResponse, error) {
@@ -366,23 +388,49 @@ func (s *deploymentVersionTestService) UpdateWorkerDeploymentVersionComputeConfi
 	if request.GetRequestId() == "" {
 		return nil, serviceerror.NewInvalidArgument("Worker Deployment Version update request is missing a request ID")
 	}
-	if s.pendingVersionUpdateID != "" && s.pendingVersionUpdateID != request.GetRequestId() {
-		return nil, serviceerror.NewInvalidArgument("retry must keep the same request ID")
+	if err := s.deniedRequests[request.GetRequestId()]; err != nil {
+		return nil, err
 	}
 	if s.versionUpdateDenial != "" {
 		denial := s.versionUpdateDenial
 		s.versionUpdateDenial = ""
-		s.pendingVersionUpdateID = request.GetRequestId()
-		return nil, serviceerror.NewFailedPrecondition(denial)
+		return nil, s.deny(request.GetRequestId(), denial)
 	}
-	s.pendingVersionUpdateID = ""
 	update := request.GetComputeConfigScalingGroups()["default"]
-	if len(request.GetComputeConfigScalingGroups()) != 1 ||
-		!slices.Equal(update.GetUpdateMask().GetPaths(), []string{"scaler.details"}) {
-		return nil, serviceerror.NewInvalidArgument("expected only the scaler details to change")
+	if len(request.GetComputeConfigScalingGroups()) != 1 {
+		return nil, serviceerror.NewInvalidArgument("expected only the default scaling group to change")
 	}
-	s.config.ScalingGroups["default"].Scaler.Details = proto.CloneOf(update.GetScalingGroup().GetScaler().GetDetails())
+	desired, current := proto.CloneOf(update.GetScalingGroup()), s.config.ScalingGroups["default"]
+	for _, path := range update.GetUpdateMask().GetPaths() {
+		switch path {
+		case "provider.type":
+			current.Provider.Type = desired.GetProvider().GetType()
+		case "provider.details":
+			current.Provider.Details = desired.GetProvider().GetDetails()
+		case "scaler.type":
+			current.Scaler.Type = desired.GetScaler().GetType()
+		case "scaler.details":
+			current.Scaler.Details = desired.GetScaler().GetDetails()
+		default:
+			return nil, serviceerror.NewInvalidArgument("unexpected update mask path " + path)
+		}
+	}
+	s.updatePaths = update.GetUpdateMask().GetPaths()
 	return &workflowservice.UpdateWorkerDeploymentVersionComputeConfigResponse{}, nil
+}
+
+func (s *deploymentVersionTestService) deny(requestID, message string) error {
+	if s.deniedRequests == nil {
+		s.deniedRequests = make(map[string]error)
+	}
+	s.deniedRequests[requestID] = serviceerror.NewFailedPrecondition(message)
+	return s.deniedRequests[requestID]
+}
+
+func (s *deploymentVersionTestService) lastUpdatePaths() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updatePaths
 }
 
 func (s *deploymentVersionTestService) DeleteWorkerDeploymentVersion(_ context.Context, request *workflowservice.DeleteWorkerDeploymentVersionRequest) (*workflowservice.DeleteWorkerDeploymentVersionResponse, error) {
