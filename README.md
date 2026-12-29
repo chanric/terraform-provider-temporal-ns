@@ -1,10 +1,14 @@
 # Temporal Namespace Terraform provider
 
-Manage Schedules, Worker Deployments, Task Queue settings, and search
-attributes inside a Temporal Namespace. The provider connects to the Namespace
-endpoint, so it works with Temporal Cloud and self-hosted Temporal. To manage Temporal Cloud
-itself, such as Namespaces and users, use the
-[Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
+Use [`chanric/temporal-ns`](https://registry.terraform.io/providers/chanric/temporal-ns/0.1.0)
+to manage Schedules and Worker Deployments in an existing Temporal Cloud or
+self-hosted Namespace. To create Temporal Cloud Namespaces or manage users,
+use the [Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
+
+The Terraform Registry currently serves **`0.1.0`**.
+The `v0.2.0` Git tag has no published binaries. Task Queue settings, custom
+Search Attribute registration, Workflow options, Worker Deployment lookups,
+version metadata and traffic ramping require a [local build](#run-a-local-build).
 
 ## Choose an example
 
@@ -14,7 +18,25 @@ itself, such as Namespaces and users, use the
 | [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
 | [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
 
+## Use Pulumi with TypeScript
+
+In an existing TypeScript project, run this from the directory containing
+`Pulumi.yaml`. Pulumi downloads the provider and generates the SDK locally.
+You can skip cloning this repository and installing Go or Terraform.
+
+```bash
+pulumi package add terraform-provider registry.terraform.io/chanric/temporal-ns 0.1.0
+```
+
+```typescript
+import * as temporalNs from "@pulumi/temporal-ns";
+```
+
+[Create a Schedule in TypeScript or run the Pulumi examples](https://github.com/chanric/temporalns-examples/tree/main/pulumi).
+
 ## What the provider manages
+
+The links below describe `main`. See the [published resource reference](https://registry.terraform.io/providers/chanric/temporal-ns/0.1.0/docs) for the fields available in `0.1.0`.
 
 | Resource | Manages |
 | --- | --- |
@@ -31,11 +53,15 @@ versions.
 
 ## Use the provider
 
+Add this configuration to your Terraform project, replace the endpoint and
+Namespace, then run `terraform init` to download the provider.
+
 ```hcl
 terraform {
   required_providers {
     temporalns = {
-      source = "chanric/temporal-ns"
+      source  = "chanric/temporal-ns"
+      version = "~> 0.1.0"
     }
   }
 }
@@ -50,8 +76,6 @@ Supply an API key through the `TEMPORAL_API_KEY` environment variable or the
 sensitive `api_key` input, which takes precedence. A non-empty key enables TLS.
 For a local server without authentication, leave `TEMPORAL_API_KEY` unset or
 set `api_key = ""`. Client certificates (mTLS) aren't supported.
-
-For the same examples in TypeScript, see the [Pulumi projects](https://github.com/chanric/temporalns-examples/tree/main/pulumi).
 
 ## Schedule timing
 
@@ -159,6 +183,8 @@ at runtime.
 
 ## Workflow options
 
+Requires a [local build](#run-a-local-build) from `main`.
+
 These optional fields apply to each Workflow the Schedule starts:
 
 ```hcl
@@ -194,11 +220,13 @@ Import doesn't manage `paused`, Workflow timeouts, the retry policy, the memo, o
 search attributes until you configure them. Until then, Terraform leaves them alone.
 Import writes time bounds in UTC and exclusions in canonical calendar JSON.
 
-Set up a [local build](#run-a-local-build), then run these commands in
-`examples/schedule` with a fresh local Temporal server and empty Terraform state.
-The existing HCL describes the same Schedule.
+Save the [Schedule configuration](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.1.0/examples/schedule/main.tf)
+as `main.tf` in an empty directory. With a fresh local Temporal server running,
+run these commands in that directory.
 
 ```bash
+unset TEMPORAL_API_KEY
+terraform init
 temporal schedule create --schedule-id weekday-demo \
   --workflow-id weekday-greeting --type Greeting --task-queue demo \
   --cron '0 8 * * 1-5'
@@ -247,7 +275,7 @@ terraform import temporalns_worker_deployment.worker billing
 terraform import temporalns_worker_deployment_version.worker billing/build-1
 ```
 
-Set `metadata = { commit = "abc123" }` to attach text values to a version.
+With a [local build](#run-a-local-build) from `main`, set `metadata = { commit = "abc123" }` to attach text values to a version.
 Terraform manages only the keys you list.
 
 ## Google Cloud Run Worker Deployment Version
@@ -304,6 +332,8 @@ before it deletes their version.
 
 ### Ramp a new version
 
+Requires a [local build](#run-a-local-build) from `main`.
+
 Add `ramping` to send a share of new Workflows to a second version:
 
 ```hcl
@@ -324,6 +354,8 @@ To promote the version, set the top-level `build_id` to `build-2` and remove
 
 ## Task Queue configuration
 
+Requires a [local build](#run-a-local-build) from `main`.
+
 Use one `temporalns_task_queue_config` resource per Task Queue and task type:
 
 ```hcl
@@ -342,6 +374,8 @@ you omit. If the Task Queue already has settings, import it first. Workflow Task
 with the type first, such as `Activity/billing`.
 
 ## Search attributes
+
+Requires a [local build](#run-a-local-build) from `main`.
 
 `temporalns_search_attribute` registers a custom search attribute in
 self-hosted Temporal. For Temporal Cloud, use
