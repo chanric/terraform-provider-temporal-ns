@@ -1,14 +1,13 @@
 # Temporal Namespace Terraform provider
 
-Use [`chanric/temporal-ns`](https://registry.terraform.io/providers/chanric/temporal-ns/0.1.0)
+Use [`chanric/temporal-ns`](https://registry.terraform.io/providers/chanric/temporal-ns/0.2.0)
 to manage Schedules and Worker Deployments in an existing Temporal Cloud or
 self-hosted Namespace. To create Temporal Cloud Namespaces or manage users,
 use the [Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
 
-The Terraform Registry currently serves **`0.1.0`**.
-The `v0.2.0` Git tag has no published binaries. Task Queue settings, custom
-Search Attribute registration, Workflow options, Worker Deployment lookups,
-version metadata and traffic ramping require a [local build](#run-a-local-build).
+The `0.2.0` release includes Schedule Workflow options, Task Queue settings,
+custom Search Attributes for self-hosted Temporal, Worker Deployment lookups,
+version metadata, and traffic ramping.
 
 ## Choose an example
 
@@ -25,7 +24,7 @@ In an existing TypeScript project, run this from the directory containing
 You can skip cloning this repository and installing Go or Terraform.
 
 ```bash
-pulumi package add terraform-provider registry.terraform.io/chanric/temporal-ns 0.1.0
+pulumi package add terraform-provider registry.terraform.io/chanric/temporal-ns 0.2.0
 ```
 
 ```typescript
@@ -36,7 +35,7 @@ import * as temporalNs from "@pulumi/temporal-ns";
 
 ## What the provider manages
 
-The links below describe `main`. See the [published resource reference](https://registry.terraform.io/providers/chanric/temporal-ns/0.1.0/docs) for the fields available in `0.1.0`.
+The links below describe `0.2.0`. See the [published resource reference](https://registry.terraform.io/providers/chanric/temporal-ns/0.2.0/docs) for its available fields.
 
 | Resource | Manages |
 | --- | --- |
@@ -61,7 +60,7 @@ terraform {
   required_providers {
     temporalns = {
       source  = "chanric/temporal-ns"
-      version = "~> 0.1.0"
+      version = "~> 0.2.0"
     }
   }
 }
@@ -183,8 +182,6 @@ at runtime.
 
 ## Workflow options
 
-Requires a [local build](#run-a-local-build) from `main`.
-
 These optional fields apply to each Workflow the Schedule starts:
 
 ```hcl
@@ -220,7 +217,7 @@ Import doesn't manage `paused`, Workflow timeouts, the retry policy, the memo, o
 search attributes until you configure them. Until then, Terraform leaves them alone.
 Import writes time bounds in UTC and exclusions in canonical calendar JSON.
 
-Save the [Schedule configuration](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.1.0/examples/schedule/main.tf)
+Save the [Schedule configuration](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.2.0/examples/schedule/main.tf)
 as `main.tf` in an empty directory. With a fresh local Temporal server running,
 run these commands in that directory.
 
@@ -275,7 +272,7 @@ terraform import temporalns_worker_deployment.worker billing
 terraform import temporalns_worker_deployment_version.worker billing/build-1
 ```
 
-With a [local build](#run-a-local-build) from `main`, set `metadata = { commit = "abc123" }` to attach text values to a version.
+Set `metadata = { commit = "abc123" }` to attach text values to a version.
 Terraform manages only the keys you list.
 
 ## Google Cloud Run Worker Deployment Version
@@ -332,8 +329,6 @@ before it deletes their version.
 
 ### Ramp a new version
 
-Requires a [local build](#run-a-local-build) from `main`.
-
 Add `ramping` to send a share of new Workflows to a second version:
 
 ```hcl
@@ -354,8 +349,6 @@ To promote the version, set the top-level `build_id` to `build-2` and remove
 
 ## Task Queue configuration
 
-Requires a [local build](#run-a-local-build) from `main`.
-
 Use one `temporalns_task_queue_config` resource per Task Queue and task type:
 
 ```hcl
@@ -374,8 +367,6 @@ you omit. If the Task Queue already has settings, import it first. Workflow Task
 with the type first, such as `Activity/billing`.
 
 ## Search attributes
-
-Requires a [local build](#run-a-local-build) from `main`.
 
 `temporalns_search_attribute` registers a custom search attribute in
 self-hosted Temporal. For Temporal Cloud, use

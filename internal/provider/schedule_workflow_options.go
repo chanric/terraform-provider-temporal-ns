@@ -28,7 +28,7 @@ const (
 	defaultRetryInitialInterval    = time.Second
 	defaultRetryBackoffCoefficient = 2.0
 	defaultRetryMaximumMultiplier  = 100
-	maxExactFloat64Integer         = 1 << 53
+	maxExactFloat64Integer         = int64(1 << 53)
 )
 
 type workflowRetryPolicyModel struct {
