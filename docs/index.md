@@ -14,10 +14,10 @@ connects to the Namespace endpoint on Temporal Cloud or a self-hosted cluster.
 
 | Example | What you'll do |
 | --- | --- |
-| [Schedules](https://github.com/chanric/temporalns-examples/tree/main/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
-| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
-| [Amazon Bedrock AgentCore](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-agentcore-full) | Deploy a Runtime, register the Worker, and run a scheduled Workflow. |
-| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
+| [Schedules](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
+| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
+| [Amazon Bedrock AgentCore](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-agentcore-full) | Deploy a Runtime, register the Worker, and run a scheduled Workflow. |
+| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
 
 ## What the provider manages
 
@@ -77,7 +77,7 @@ Set `TEMPORAL_API_KEY` to an API key with access to the Namespace. An explicit
 
 ### Create a local Schedule
 
-Save the [Schedule example](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.2.0/examples/schedule/main.tf)
+Save the [Schedule example](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.3.0/examples/schedule/main.tf)
 as `main.tf` in an empty directory. It includes the local provider configuration.
 Keep the dev server running. In a second terminal with `TEMPORAL_API_KEY`
 unset, switch to that directory and create the Schedule in a paused state.

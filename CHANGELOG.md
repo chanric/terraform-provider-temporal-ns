@@ -1,10 +1,15 @@
-## Unreleased
+## 0.3.0
 
 ### Features
 
 - Register an Amazon Bedrock AgentCore Runtime endpoint with `agent_core`.
-- Set `wait_for_task_queues = true` on a Worker Deployment Version to wait up
-  to five minutes for its first registered Task Queue before promotion.
+
+### Behavior change
+
+- New Worker Deployment Versions now wait up to five minutes for the first
+  Task Queue to register. This applies to Lambda, Cloud Run, and AgentCore.
+  Set `wait_for_task_queues = false` if a later step starts your Worker.
+  Existing versions do not need to re-register when you upgrade.
 
 ### Fixes
 

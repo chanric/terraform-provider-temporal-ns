@@ -44,7 +44,6 @@ resource "temporalns_worker_deployment_version" "agent_core" {
   deployment_name = "assistant"
   build_id        = "build-1"
 
-  wait_for_task_queues = true
   agent_core = {
     endpoint_arn        = "arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/assistant-a1b2c3d4e5/runtime-endpoint/build_1"
     invocation_role_arn = "arn:aws:iam::111122223333:role/temporal-invocation"
@@ -67,7 +66,7 @@ resource "temporalns_worker_deployment_version" "agent_core" {
 - `cloud_run` (Attributes) The default Temporal scaling group for a Google Cloud Run Worker Pool. (see [below for nested schema](#nestedatt--cloud_run))
 - `metadata` (Map of String) Text values to attach to the version, such as a commit or a release URL. Entries with other keys are left alone.
 - `scaling_group` (Attributes) The default Temporal scaling group for AWS Lambda. (see [below for nested schema](#nestedatt--scaling_group))
-- `wait_for_task_queues` (Boolean) Wait up to five minutes for this Build ID to register at least one Task Queue on creation or when enabled. Defaults to false. A registered queue can have zero active pollers.
+- `wait_for_task_queues` (Boolean) Defaults to true. Wait up to five minutes for this Build ID to register at least one Task Queue on creation or when re-enabled. Set to false if the Worker starts in a later deployment step. A registered queue can have zero active pollers.
 
 <a id="nestedatt--agent_core"></a>
 ### Nested Schema for `agent_core`

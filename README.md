@@ -1,22 +1,21 @@
 # Temporal Namespace Terraform provider
 
-Use [`chanric/temporal-ns`](https://registry.terraform.io/providers/chanric/temporal-ns/0.2.0)
+Use [`chanric/temporal-ns`](https://registry.terraform.io/providers/chanric/temporal-ns/0.3.0)
 to manage Schedules and Worker Deployments in an existing Temporal Cloud or
 self-hosted Namespace. To create Temporal Cloud Namespaces or manage users,
 use the [Temporal Cloud provider](https://github.com/temporalio/terraform-provider-temporalcloud).
 
-**Preview on main.** Amazon Bedrock AgentCore Runtime and the optional
-Task Queue registration check require a [local build](#run-a-local-build)
-until 0.3.0 is published. The installation examples use the stable 0.2.0 release.
+Version `0.3.0` adds Amazon Bedrock AgentCore Runtime and waits for
+Task Queue registration by default.
 
 ## Choose an example
 
 | Example | What you'll do |
 | --- | --- |
-| [Schedules](https://github.com/chanric/temporalns-examples/tree/main/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
-| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
-| [Amazon Bedrock AgentCore](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-agentcore-full) | Deploy a Runtime, register the Worker, and run a scheduled Workflow. |
-| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/main/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
+| [Schedules](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/schedules) | Create five paused Schedules with calendar, interval, and cron rules. |
+| [AWS Lambda](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-lambda) | Deploy a versioned Lambda Worker and run a Workflow from a Schedule. |
+| [Amazon Bedrock AgentCore](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-agentcore-full) | Deploy a Runtime, register the Worker, and run a scheduled Workflow. |
+| [Google Cloud Run](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/cloud-run) | Deploy a Worker Pool and roll out a new Build ID while a Schedule runs. |
 
 ## Use Pulumi with TypeScript
 
@@ -25,18 +24,18 @@ In an existing TypeScript project, run this from the directory containing
 You can skip cloning this repository and installing Go or Terraform.
 
 ```bash
-pulumi package add terraform-provider registry.terraform.io/chanric/temporal-ns 0.2.0
+pulumi package add terraform-provider registry.terraform.io/chanric/temporal-ns 0.3.0
 ```
 
 ```typescript
 import * as temporalNs from "@pulumi/temporal-ns";
 ```
 
-[Create a Schedule in TypeScript or run the Pulumi examples](https://github.com/chanric/temporalns-examples/tree/main/pulumi).
+[Create a Schedule in TypeScript or run the Pulumi examples](https://github.com/chanric/temporalns-examples/tree/v0.3.0/pulumi).
 
 ## What the provider manages
 
-The links below describe the current source tree. See the [published resource reference](https://registry.terraform.io/providers/chanric/temporal-ns/0.2.0/docs) for its available fields.
+The links below describe the current source tree. See the [published resource reference](https://registry.terraform.io/providers/chanric/temporal-ns/0.3.0/docs) for its available fields.
 
 | Resource | Manages |
 | --- | --- |
@@ -61,7 +60,7 @@ terraform {
   required_providers {
     temporalns = {
       source  = "chanric/temporal-ns"
-      version = "~> 0.2.0"
+      version = "~> 0.3.0"
     }
   }
 }
@@ -218,7 +217,7 @@ Import doesn't manage `paused`, Workflow timeouts, the retry policy, the memo, o
 search attributes until you configure them. Until then, Terraform leaves them alone.
 Import writes time bounds in UTC and exclusions in canonical calendar JSON.
 
-Save the [Schedule configuration](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.2.0/examples/schedule/main.tf)
+Save the [Schedule configuration](https://github.com/chanric/terraform-provider-temporal-ns/blob/v0.3.0/examples/schedule/main.tf)
 as `main.tf` in an empty directory. With a fresh local Temporal server running,
 run these commands in that directory.
 
@@ -278,11 +277,13 @@ Terraform manages only the keys you list.
 
 ### Wait for the first Task Queue
 
-For Lambda, Cloud Run, or AgentCore, set `wait_for_task_queues = true` to
-wait up to five minutes for the version to register at least one Task Queue.
-The check runs on creation and when you turn it on. Omitting it keeps the
-original behavior. Reference the version's Build ID from the Current resource
-so Terraform waits before promoting it.
+Starting in 0.3.0, Terraform waits up to five minutes for a new Lambda,
+Cloud Run, or AgentCore version to register its first Task Queue. Reference
+the version's Build ID from the Current resource so promotion waits too.
+
+Set `wait_for_task_queues = false` if your pipeline starts the Worker in a
+later step. Removing that opt-out re-enables the check. Refreshing or importing
+an existing version does not wait.
 
 A Worker can scale to zero after registration. Run a test Workflow to verify
 that the intended queue and Worker can process tasks. If registration times
@@ -292,8 +293,8 @@ whose creation failed.
 
 ## Amazon Bedrock AgentCore Worker Deployment Version
 
-[Register an existing endpoint](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-agentcore)
-or [deploy the Runtime, Worker, and Schedule together](https://github.com/chanric/temporalns-examples/tree/main/terraform/aws-agentcore-full).
+[Register an existing endpoint](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-agentcore)
+or [deploy the Runtime, Worker, and Schedule together](https://github.com/chanric/temporalns-examples/tree/v0.3.0/terraform/aws-agentcore-full).
 
 Use `agent_core` to register a Runtime endpoint for one Build ID. Configure the
 Worker with the same Deployment name and Build ID. Give Temporal the endpoint
@@ -305,9 +306,8 @@ before applying, because Temporal invokes it during registration.
 
 ```hcl
 resource "temporalns_worker_deployment_version" "agent_core" {
-  deployment_name      = "assistant"
-  build_id             = "build-1"
-  wait_for_task_queues = true
+  deployment_name = "assistant"
+  build_id        = "build-1"
 
   agent_core = {
     endpoint_arn        = "arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/assistant-a1b2c3d4e5/runtime-endpoint/build_1"

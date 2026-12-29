@@ -27,6 +27,7 @@ func TestWorkerDeploymentVersionProvider(t *testing.T) {
 	cliConfigPath := buildTerraformProvider(t)
 
 	workflowService := &deploymentVersionTestService{
+		taskQueueReadyOnDescribe: 1,
 		// Temporal reports IAM that AWS hasn't applied yet as either error, depending on which Lambda call it denies.
 		versionCreateDenials: []string{
 			"default: cannot access the compute resource: Lambda GetFunction AccessDeniedException",

@@ -29,7 +29,6 @@ resource "temporalns_worker_deployment_version" "agent_core" {
   deployment_name = "assistant"
   build_id        = "build-1"
 
-  wait_for_task_queues = true
   agent_core = {
     endpoint_arn        = "arn:aws:bedrock-agentcore:us-west-2:111122223333:runtime/assistant-a1b2c3d4e5/runtime-endpoint/build_1"
     invocation_role_arn = "arn:aws:iam::111122223333:role/temporal-invocation"

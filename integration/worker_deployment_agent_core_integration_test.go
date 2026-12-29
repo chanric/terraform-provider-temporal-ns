@@ -59,7 +59,6 @@ resource "terraform_data" "endpoint" {
 resource "temporalns_worker_deployment_version" "test" {
   deployment_name = temporalns_worker_deployment.test.name
   build_id        = "build-1"
-  wait_for_task_queues = true
   scaling_group = !var.lambda ? null : {
     lambda_function_arn = "arn:aws:lambda:us-west-2:123456789012:function:test-worker:2"
     invocation_role_arn = "arn:aws:iam::123456789012:role/test-invocation"
@@ -101,8 +100,6 @@ resource "temporalns_worker_deployment_version" "test" {
 	runTerraform(0, "apply", "-auto-approve", "-var=cooloff_ms=0")
 	runTerraform(0, "state", "rm", "temporalns_worker_deployment_version.test")
 	runTerraform(0, "import", "-var=cooloff_ms=0", "temporalns_worker_deployment_version.test", workflowService.name()+"/build-1")
-	// Import cannot infer the local readiness option.
-	runTerraform(0, "apply", "-auto-approve", "-var=cooloff_ms=0")
 	runTerraform(0, "plan", "-detailed-exitcode", "-var=cooloff_ms=0")
 
 	runTerraform(0, "apply", "-auto-approve", "-var=endpoint=build_1b")
@@ -122,6 +119,38 @@ resource "temporalns_worker_deployment_version" "test" {
 	if workflowService.snapshot() != nil {
 		t.Fatal("expected the AgentCore Worker Deployment Version to be deleted")
 	}
+
+	t.Run("RegistrationOptOut", func(t *testing.T) {
+		workflowService.mu.Lock()
+		workflowService.taskQueueReadyOnDescribe = 0
+		workflowService.versionDescribes = 0
+		workflowService.mu.Unlock()
+		const setting = "  wait_for_task_queues = var.wait\n"
+		optOutConfig := strings.Replace(config, "  agent_core =", setting+"  agent_core =", 1) + `
+variable "wait" {
+  type    = bool
+  default = null
+}
+`
+		runTerraform := configureTerraform(t, terraformBinary, cliConfigPath, optOutConfig, listener.Addr().String(), "")
+		runTerraform(0, "apply", "-auto-approve", "-var=wait=false")
+		workflowService.mu.Lock()
+		describes := workflowService.versionDescribes
+		workflowService.mu.Unlock()
+		if describes != 0 {
+			t.Fatalf("expected no registration checks when disabled, got %d", describes)
+		}
+		runTerraform(0, "plan", "-detailed-exitcode", "-var=wait=false")
+		workflowService.mu.Lock()
+		workflowService.taskQueueReadyOnDescribe = 1
+		workflowService.mu.Unlock()
+		output := runTerraform(0, "apply", "-auto-approve")
+		if !strings.Contains(output, "0 added, 1 changed, 0 destroyed") {
+			t.Fatalf("expected removing the opt-out to enable waiting in place: %s", output)
+		}
+		runTerraform(0, "plan", "-detailed-exitcode")
+		runTerraform(0, "destroy", "-auto-approve")
+	})
 
 	t.Run("RegistrationFailure", func(t *testing.T) {
 		const route = `

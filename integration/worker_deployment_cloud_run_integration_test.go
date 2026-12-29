@@ -18,6 +18,7 @@ func TestCloudRunWorkerDeploymentVersion(t *testing.T) {
 	cliConfigPath := buildTerraformProvider(t)
 	const tokenDenied = "default: worker pool not found: rpc error: code = Unauthenticated desc = transport: per-RPC creds failed due to error: impersonate: status code 403: Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist)"
 	workflowService := &deploymentVersionTestService{
+		taskQueueReadyOnDescribe: 1,
 		versionCreateDenials: []string{
 			tokenDenied,
 			"default: worker pool not found: rpc error: code = PermissionDenied desc = Permission 'run.workerpools.get' denied on resource",

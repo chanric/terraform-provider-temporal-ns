@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -103,7 +104,9 @@ func (*workerDeploymentVersionResource) Schema(_ context.Context, _ resource.Sch
 			},
 			"wait_for_task_queues": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Wait up to five minutes for this Build ID to register at least one Task Queue on creation or when enabled. Defaults to false. A registered queue can have zero active pollers.",
+				Computed:    true,
+				Default:     booldefault.StaticBool(true),
+				Description: "Defaults to true. Wait up to five minutes for this Build ID to register at least one Task Queue on creation or when re-enabled. Set to false if the Worker starts in a later deployment step. A registered queue can have zero active pollers.",
 			},
 			"cloud_run": cloudRunScalingGroupSchema(),
 			"metadata": schema.MapAttribute{
@@ -364,6 +367,10 @@ func (r *workerDeploymentVersionResource) Read(ctx context.Context, request reso
 	if err != nil {
 		response.Diagnostics.AddError("Read Temporal scaling group", err.Error())
 		return
+	}
+	// Imported versions and older state have no local registration preference.
+	if stateVersion.WaitForTaskQueues.IsNull() {
+		stateVersion.WaitForTaskQueues = types.BoolValue(true)
 	}
 	stateVersion.Metadata = refreshVersionMetadata(stateVersion.Metadata, versionInfo.GetMetadata())
 	response.Diagnostics.Append(response.State.Set(ctx, &stateVersion)...)
